@@ -124,6 +124,33 @@ pi -e git:github.com/r007b34r/pi-memkernel
 
 和 MemKernel 不同的是模型运行方式：这里走 HTTP 端点而不是进程内链 llama.cpp，保持零依赖，能接 llama.cpp、Ollama 或任意 OpenAI-compatible 服务；不配置端点时用字符三元组哈希嵌入。C++ 库、CUDA 后端和预编译 wheel 不在这个包里。
 
+## 本地 llama.cpp 加载 Qwen3 模型
+
+上游 MemKernel 在进程内跑 Qwen3-Embedding-0.6B 和 Qwen3-Reranker-0.6B。这里用同一份两个 GGUF 文件，跑在 llama.cpp 的 HTTP 服务后面。
+
+```bash
+mkdir -p ~/models/memkernel && cd ~/models/memkernel
+curl -L -o Qwen3-Embedding-0.6B-Q8_0.gguf \
+  https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf
+curl -L -o qwen3-reranker-0.6b-q8_0.gguf \
+  https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/resolve/main/qwen3-reranker-0.6b-q8_0.gguf
+
+llama-server -m Qwen3-Embedding-0.6B-Q8_0.gguf --embeddings --host 127.0.0.1 --port 8081 -c 4096 -a qwen3-embedding-0.6b -ngl 99 &
+llama-server -m qwen3-reranker-0.6b-q8_0.gguf --reranking --host 127.0.0.1 --port 8082 -c 4096 -a qwen3-reranker-0.6b -ngl 99 &
+```
+
+或者用 `scripts/start-models.sh` 加模型目录。然后在启动 Pi 前设置：
+
+```bash
+export PI_MEMKERNEL_EMBED_URL=http://127.0.0.1:8081/v1
+export PI_MEMKERNEL_EMBED_MODEL=qwen3-embedding-0.6b
+export PI_MEMKERNEL_EMBED_DIM=256
+export PI_MEMKERNEL_RERANK_URL=http://127.0.0.1:8082/v1
+export PI_MEMKERNEL_RERANK_MODEL=qwen3-reranker-0.6b
+```
+
+重排同时读 `score` 和 llama.cpp 的 `relevance_score` 字段。`PI_MEMKERNEL_EMBED_DIM=1024` 保留 Qwen3 的完整向量，但固定预算里的索引槽会变少（128 KB 下 256 维是 83 个，1024 维是 21 个）。
+
 ## 开发
 
 测试要 Bun，类型检查要 Node 22+。

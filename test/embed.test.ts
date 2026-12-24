@@ -26,8 +26,8 @@ beforeAll(() => {
       if (url.pathname === "/v1/rerank") {
         const body = (await req.json()) as { documents: string[] };
         const results = body.documents
-          .map((doc, index) => ({ index, score: doc.includes("port") ? 0.9 : 0.1 }))
-          .sort((a, b) => b.score - a.score);
+          .map((doc, index) => ({ index, relevance_score: doc.includes("port") ? 0.9 : 0.1 }))
+          .sort((a, b) => b.relevance_score - a.relevance_score);
         return Response.json({ results });
       }
       return new Response("not found", { status: 404 });

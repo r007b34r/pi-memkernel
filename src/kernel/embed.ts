@@ -172,15 +172,16 @@ export class HttpReranker implements Reranker {
     });
     if (!res.ok) throw new Error(`rerank endpoint returned ${res.status}`);
     const payload = (await res.json()) as
-      | { results?: Array<{ index?: number; score?: number }> }
-      | Array<{ index?: number; score?: number }>;
+      | { results?: Array<{ index?: number; score?: number; relevance_score?: number }> }
+      | Array<{ index?: number; score?: number; relevance_score?: number }>;
     const rows = Array.isArray(payload) ? payload : payload.results;
     if (!Array.isArray(rows)) throw new Error("rerank endpoint returned no results");
     const scores = new Array<number>(documents.length).fill(0);
     for (const row of rows) {
       if (typeof row.index !== "number" || row.index < 0 || row.index >= documents.length) continue;
-      if (typeof row.score !== "number") continue;
-      scores[row.index] = row.score;
+      const value = row.score ?? row.relevance_score;
+      if (typeof value !== "number") continue;
+      scores[row.index] = value;
     }
     return scores;
   }

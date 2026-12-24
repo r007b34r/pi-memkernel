@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- Reranker accepts llama.cpp's `relevance_score` field as well as `score`.
+- `scripts/start-models.sh` starts the Qwen3 embedding and rerank llama.cpp servers with the documented ports and aliases.
+- Both READMEs document the local llama.cpp + Qwen3 model setup and the dimension trade-off (83 index slots at 256 dims, 21 at 1024, on a 128 KB store).
+
 ## 0.2.0
 
 - Embedding backend: OpenAI-compatible /v1/embeddings over HTTP (llama.cpp, Ollama, OpenAI), Matryoshka truncation via PI_MEMKERNEL_EMBED_DIM, fallback to the built-in hash embedder when the endpoint fails.

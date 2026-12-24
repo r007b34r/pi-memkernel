@@ -124,6 +124,33 @@ Ported from MemKernel: `compute_layout`, `default_tx_bytes`, record sizes (28-by
 
 Different from MemKernel: the model runtime is an HTTP endpoint instead of an in-process llama.cpp build, so the extension stays dependency-free and works with llama.cpp, Ollama or any OpenAI-compatible server. With no endpoint it uses the hashed character-trigram embedder. The C++ library, CUDA backends and prebuilt wheels are not part of this package.
 
+## Local Qwen3 models with llama.cpp
+
+The upstream MemKernel runs Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B in-process. Here the same two GGUF files run behind llama.cpp's HTTP server.
+
+```bash
+mkdir -p ~/models/memkernel && cd ~/models/memkernel
+curl -L -o Qwen3-Embedding-0.6B-Q8_0.gguf \
+  https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf
+curl -L -o qwen3-reranker-0.6b-q8_0.gguf \
+  https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/resolve/main/qwen3-reranker-0.6b-q8_0.gguf
+
+llama-server -m Qwen3-Embedding-0.6B-Q8_0.gguf --embeddings --host 127.0.0.1 --port 8081 -c 4096 -a qwen3-embedding-0.6b -ngl 99 &
+llama-server -m qwen3-reranker-0.6b-q8_0.gguf --reranking --host 127.0.0.1 --port 8082 -c 4096 -a qwen3-reranker-0.6b -ngl 99 &
+```
+
+Or run `scripts/start-models.sh` with the model directory. Then start Pi with:
+
+```bash
+export PI_MEMKERNEL_EMBED_URL=http://127.0.0.1:8081/v1
+export PI_MEMKERNEL_EMBED_MODEL=qwen3-embedding-0.6b
+export PI_MEMKERNEL_EMBED_DIM=256
+export PI_MEMKERNEL_RERANK_URL=http://127.0.0.1:8082/v1
+export PI_MEMKERNEL_RERANK_MODEL=qwen3-reranker-0.6b
+```
+
+The reranker reads both `score` and llama.cpp's `relevance_score` field. `PI_MEMKERNEL_EMBED_DIM=1024` keeps the full Qwen3 vector, at the cost of fewer index slots in the fixed budget (21 at 128 KB; 83 at 256).
+
 ## Development
 
 Tests need Bun; type checking needs Node 22+.
