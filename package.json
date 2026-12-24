@@ -23,8 +23,7 @@
     "README.zh-CN.md",
     "LICENSE",
     "CHANGELOG.md",
-    "LICENSES",
-    "scripts"
+    "LICENSES"
   ],
   "pi": {
     "extensions": [
@@ -40,7 +39,6 @@
     "typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
     "@types/bun": "^1.1.0",
     "@types/node": "^22.0.0",

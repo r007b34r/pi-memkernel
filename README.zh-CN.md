@@ -23,6 +23,7 @@ uv pip install --python venv/bin/python ./memkernel-1.2.1-cp312-cp312-macosx_14_
 2. 把两个 GGUF 模型放到上游查找的目录（默认 `~/.cache/memkernel/models`），文件名 `qwen3-embedding-0.6b-q8_0.gguf` 和 `qwen3-reranker-0.6b-q8_0.gguf`：
 
 ```bash
+mkdir -p ~/.cache/memkernel/models
 curl -L -o ~/.cache/memkernel/models/qwen3-embedding-0.6b-q8_0.gguf \
   https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf
 curl -L -o ~/.cache/memkernel/models/qwen3-reranker-0.6b-q8_0.gguf \

@@ -23,6 +23,7 @@ uv pip install --python venv/bin/python ./memkernel-1.2.1-cp312-cp312-macosx_14_
 2. Put the two GGUF models where upstream looks (`~/.cache/memkernel/models` by default), named `qwen3-embedding-0.6b-q8_0.gguf` and `qwen3-reranker-0.6b-q8_0.gguf`:
 
 ```bash
+mkdir -p ~/.cache/memkernel/models
 curl -L -o ~/.cache/memkernel/models/qwen3-embedding-0.6b-q8_0.gguf \
   https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf
 curl -L -o ~/.cache/memkernel/models/qwen3-reranker-0.6b-q8_0.gguf \
