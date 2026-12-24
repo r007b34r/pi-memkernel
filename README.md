@@ -66,7 +66,7 @@ MemKernel uses Qwen3-Embedding-0.6B + Qwen3-Reranker-0.6B through llama.cpp. Thi
 
 ```bash
 bun install
-bun test        # 31 tests: layout, store, trust, eviction, recall, persistence, extension
+bun test        # 32 tests: layout, store, trust, eviction, recall, persistence, extension
 bun run typecheck
 ```
 
