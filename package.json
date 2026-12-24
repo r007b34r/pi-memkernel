@@ -1,6 +1,6 @@
 {
   "name": "pi-memkernel",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "MemKernel ported to a Pi coding agent extension: a fixed-byte memory store with a U>T>A trust ring, eviction and per-project persistence.",
   "license": "MIT",
   "type": "module",

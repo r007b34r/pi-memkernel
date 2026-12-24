@@ -17,6 +17,7 @@ export interface ExtractedFact {
   text: string;
   tier?: ItemTier;
   replaces?: string;
+  entities?: string[];
 }
 
 export interface ExtractTurn {
@@ -71,7 +72,7 @@ export function calendarAnchorOk(fact: string, contextYear: number): boolean {
 
 export function buildExtractionPrompt(turn: ExtractTurn, existing: string[]): string {
   return [
-    "Extract durable facts from this turn as JSON. Reply with {\"facts\":[{\"op\":\"add\"|\"supersede\",\"text\":\"...\",\"tier\":\"core\"|\"durable\"|\"event\",\"replaces\":\"exact text of an existing fact when op=supersede\"}]}.",
+    "Extract durable facts from this turn as JSON. Reply with {\"facts\":[{\"op\":\"add\"|\"supersede\",\"text\":\"...\",\"tier\":\"core\"|\"durable\"|\"event\",\"entities\":[\"names\"],\"replaces\":\"exact text of an existing fact when op=supersede\"}]}.",
     "Rules: one short fact per entry; keep ports, paths and error codes exactly as written; never invent values; resolve relative dates; if nothing durable was said return {\"facts\":[]}.",
     `Existing facts: ${JSON.stringify(existing.slice(0, 40))}`,
     `User: ${turn.user}`,
@@ -132,6 +133,10 @@ export function parseFacts(content: string, maxFacts = 8): ExtractedFact[] {
       f.tier === "core" || f.tier === "durable" || f.tier === "event" || f.tier === "buffer" ? f.tier : "event";
     const fact: ExtractedFact = { op, text: f.text.trim(), tier };
     if (typeof f.replaces === "string" && f.replaces.trim()) fact.replaces = f.replaces.trim();
+    if (Array.isArray(f.entities)) {
+      const names = f.entities.filter((e): e is string => typeof e === "string" && e.trim().length > 0).slice(0, 4);
+      if (names.length > 0) fact.entities = names;
+    }
     out.push(fact);
   }
   return out;
@@ -174,7 +179,14 @@ export function applyFacts(
   let applied = 0;
   for (const fact of facts) {
     if (!fact.text.trim()) continue;
-    const input = { text: fact.text, src, owner, tier: fact.tier ?? "event", kind: "fact" as const };
+    const input = {
+      text: fact.text,
+      src,
+      owner,
+      tier: fact.tier ?? "event",
+      kind: "fact" as const,
+      entities: fact.entities ?? [],
+    };
     if (fact.op === "supersede" && fact.replaces) {
       const target = store.items().find((it) => it.text.trim() === fact.replaces?.trim());
       if (target) {
@@ -239,6 +251,7 @@ export async function consolidateWithLlm(cfg: ExtractConfig, store: MemStore, th
         owner: a.owner,
         tier: a.tier,
         kind: a.kind,
+        entities: store.entitiesOf(keeper.id),
       });
       for (const g of group) {
         if (g.id === keeper.id) continue;

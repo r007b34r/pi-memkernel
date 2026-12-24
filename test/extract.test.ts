@@ -148,6 +148,18 @@ describe("applyFacts", () => {
   });
 });
 
+describe("entities from extraction", () => {
+  test("parsed entities create entity edges on the stored fact", () => {
+    const facts = parseFacts(JSON.stringify({ facts: [{ op: "add", text: "staging 端口是 7443", tier: "core", entities: ["staging", "svc-auth"] }] }));
+    expect(facts[0].entities).toEqual(["staging", "svc-auth"]);
+    const store = new MemStore({ capacityBytes: 32 * 1024 });
+    applyFacts(store, facts, "U", "user", "staging 端口是 7443");
+    const item = store.items()[0];
+    expect(store.entitiesOf(item.id)).toContain("staging");
+    store.verifyInvariants();
+  });
+});
+
 describe("LLM consolidation", () => {
   test("merges a near-duplicate cluster into one item", async () => {
     mode = "merge";

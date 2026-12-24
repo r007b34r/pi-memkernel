@@ -37,6 +37,8 @@ pi -e git:github.com/r007b34r/pi-memkernel
 | `PI_MEMKERNEL_EXTRACT_URL` | 未设置 | 每轮后抽取事实用的 OpenAI-compatible chat 基础地址 |
 | `PI_MEMKERNEL_EXTRACT_MODEL` | 未设置 | 抽取模型名 |
 | `PI_MEMKERNEL_EXTRACT_KEY` | 未设置 | 抽取模型的 Bearer token |
+| `PI_MEMKERNEL_LOCAL_LLAMA` | 开启 | 设为 `0` 关闭自动启动的 llama-server 子进程 |
+| `PI_MEMKERNEL_MODEL_DIR` | `~/.cache/memkernel/models`、`~/models/memkernel`、`data/models` | 两个 GGUF 文件的查找目录 |
 
 同时设置 `PI_MEMKERNEL_EMBED_URL` 和 `PI_MEMKERNEL_EMBED_MODEL` 就会切到真实嵌入。Qwen3-Embedding-0.6B 输出 1024 维，`PI_MEMKERNEL_EMBED_DIM=256` 会截断再归一化，Qwen3 原生支持这种截断。请求失败或超时时，该条文本回落到哈希向量，端点挂掉不会打断对话。
 
@@ -127,7 +129,8 @@ pi -e git:github.com/r007b34r/pi-memkernel
 
 - 事实里的端口、路径、错误码必须在源轮次里出现，否则丢弃；
 - 四位数字年份必须在当前年份 ±5 年内；
-- 用户轮次产出的事实写为 `U`，工具产出写为 `T`，低信任 supersede 由存储拒绝。
+- 用户轮次产出的事实写为 `U`，工具产出写为 `T`，低信任 supersede 由存储拒绝；
+- 随事实返回的实体写入实体表和条目边，后续查询能吃到一跳实体扩散。
 
 JSON 回复不合法会累加写错误计数，在 `memkernel_status` 里显示。满 20 轮且压力到低水位时，合并整理让模型把近似重复簇（余弦 ≥ 0.88、同信任级）归并成一条；没有抽取模型时回落到确定性的余弦合并。
 
@@ -135,7 +138,7 @@ JSON 回复不合法会累加写错误计数，在 `memkernel_status` 里显示�
 
 移植自 MemKernel：`compute_layout`、`default_tx_bytes`、各记录大小（条目 28 字节、实体 14 字节、边 4 字节、token 3 字节）、`U > T > A` 规则、保留权重公式、八条不变量、事务回滚、固定字节预算、每项目一份存储、Log-Det 选择、实体扩散、合并整理、带日历锚点和字面量溯源校验的 LLM 事实抽取，以及嵌入/重排拆分。
 
-和 MemKernel 不同的是模型运行方式：这里走 HTTP 端点而不是进程内链 llama.cpp，保持零依赖，能接 llama.cpp、Ollama 或任意 OpenAI-compatible 服务；不配置端点时用字符三元组哈希嵌入。C++ 库、CUDA 后端和预编译 wheel 不在这个包里。
+模型运行：两个 Qwen3 GGUF 文件在模型目录里时，扩展会在会话开始时自己在空闲回环端口起 llama-server 子进程，结束时关掉，不用设 HTTP 变量。显式设置 `PI_MEMKERNEL_EMBED_*` / `PI_MEMKERNEL_RERANK_*` 会覆盖本地服务；`PI_MEMKERNEL_LOCAL_LLAMA=0` 关闭自动启动。
 
 ## 本地 llama.cpp 加载 Qwen3 模型
 
@@ -170,11 +173,11 @@ export PI_MEMKERNEL_RERANK_MODEL=qwen3-reranker-0.6b
 
 ```bash
 bun install
-bun test          # 63 项测试
+bun test          # 64 项测试
 bun run typecheck
 ```
 
-测试覆盖：压力下的字节预算、超大写入回滚、信任锁、重复条目升级、淘汰优先级、Log-Det 选择、实体扩散、合并整理、空查询和无关查询、中文召回、快照往返、损坏快照隔离、维度自适应布局、经本地 HTTP 服务的嵌入与重排，以及用桩 `ExtensionAPI` 测的扩展钩子。
+测试覆盖：压力下的字节预算、超大写入回滚、信任锁、重复条目升级、淘汰优先级、Log-Det 选择、实体扩散、合并整理、空查询和无关查询、中文召回、快照往返、损坏快照隔离、维度自适应布局、经本地 HTTP 服务的嵌入与重排，抽取事实的实体建边，以及用桩 `ExtensionAPI` 测的扩展钩子。
 
 ## 致谢
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Local llama.cpp auto-start: when Qwen3 embedding and rerank GGUF files are found, llama-server children are spawned on free loopback ports at session_start and stopped at session_shutdown; explicit URL variables override, PI_MEMKERNEL_LOCAL_LLAMA=0 disables.
+- Extracted facts now carry entities into the entity table and item edges.
+- 64 tests.
+
 ## 0.3.0
 
 - Background fact extraction: turns are sent to an OpenAI-compatible chat model (`PI_MEMKERNEL_EXTRACT_URL/MODEL/KEY`) and parsed into add/supersede facts; raw turns are not stored while an extractor is configured.

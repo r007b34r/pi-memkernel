@@ -7,6 +7,8 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import piMemKernel, { formatRecall, storeConfigFromEnv } from "../src/index";
 
+process.env.PI_MEMKERNEL_LOCAL_LLAMA = "0";
+
 type Handler = (event: unknown, ctx: unknown) => unknown;
 
 interface ToolDef {

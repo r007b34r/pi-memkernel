@@ -15,6 +15,7 @@ import {
   type RerankerConfig,
 } from "./kernel/embed";
 import { applyFacts, consolidateWithLlm, extractConfigFromEnv, extractFromTurn } from "./kernel/extract";
+import { findLocalModels, startLocalServers, type LocalServers } from "./kernel/llama";
 import { loadStore, saveStore, storePath } from "./kernel/persist";
 import { MemStore, type ItemInput, type RecallHit, type ScoredHit, type StoreConfig } from "./kernel/store";
 
@@ -22,8 +23,15 @@ const TOOL_PREFIX = "memkernel";
 const MAX_TOOL_TEXT = 1200;
 const WAKE_TURNS = 20;
 
+function localModelsEnabled(env: NodeJS.ProcessEnv): boolean {
+  if (env.PI_MEMKERNEL_LOCAL_LLAMA === "0") return false;
+  if (env.PI_MEMKERNEL_EMBED_URL && env.PI_MEMKERNEL_EMBED_MODEL) return false;
+  return findLocalModels(env) !== null;
+}
+
 export function embedConfigFromEnv(env: NodeJS.ProcessEnv = process.env): EmbedderConfig {
-  const rawDim = Number(env.PI_MEMKERNEL_EMBED_DIM ?? (env.PI_MEMKERNEL_EMBED_URL && env.PI_MEMKERNEL_EMBED_MODEL ? 256 : 64));
+  const remote = Boolean(env.PI_MEMKERNEL_EMBED_URL && env.PI_MEMKERNEL_EMBED_MODEL);
+  const rawDim = Number(env.PI_MEMKERNEL_EMBED_DIM ?? (remote || localModelsEnabled(env) ? 256 : 64));
   const dim = Number.isFinite(rawDim) ? Math.min(1024, Math.max(32, Math.round(rawDim))) : 64;
   return {
     url: env.PI_MEMKERNEL_EMBED_URL,
@@ -83,9 +91,11 @@ function sigmoid(x: number): number {
 export default function piMemKernel(pi: ExtensionAPI): void {
   const embedConfig = embedConfigFromEnv();
   const config = storeConfigFromEnv(process.env, embedConfig.dim);
-  const embedder: Embedder = createEmbedder(embedConfig);
+  let embedder: Embedder = createEmbedder(embedConfig);
   const fallback = new HashEmbedder(config.dim ?? 64);
-  const reranker: Reranker | null = createReranker(rerankConfigFromEnv());
+  let reranker: Reranker | null = createReranker(rerankConfigFromEnv());
+  const localModels = localModelsEnabled(process.env) ? findLocalModels(process.env) : null;
+  let localServers: LocalServers | null = null;
   const extractConfig = extractConfigFromEnv();
   let store = new MemStore(config);
   let cwd = process.cwd();
@@ -194,6 +204,16 @@ export default function piMemKernel(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (_event, ctx: ExtensionContext) => {
     cwd = ctx.cwd;
+    if (localModels && !localServers) {
+      try {
+        localServers = await startLocalServers(localModels);
+        embedder = createEmbedder({ url: localServers.embedUrl, model: "qwen3-embedding-0.6b", dim: config.dim ?? 256 });
+        if (!reranker) reranker = createReranker({ url: localServers.rerankUrl, model: "qwen3-reranker-0.6b" });
+      } catch {
+        // Missing binary or model leaves the hash embedder in place.
+        localServers = null;
+      }
+    }
     store = await loadStore(cwd, config);
   });
 
@@ -255,6 +275,10 @@ export default function piMemKernel(pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", async () => {
     await saveChain;
+    if (localServers) {
+      localServers.stop();
+      localServers = null;
+    }
   });
 
   pi.registerTool({
