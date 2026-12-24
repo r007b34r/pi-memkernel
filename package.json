@@ -1,0 +1,48 @@
+{
+  "name": "pi-memkernel",
+  "version": "0.1.0",
+  "description": "MemKernel ported to a Pi coding agent extension: a fixed-byte memory store with a U>T>A trust ring, eviction and per-project persistence.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/r007b34r/pi-memkernel.git"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi",
+    "memory",
+    "memkernel",
+    "fixed-byte",
+    "agent-memory"
+  ],
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@types/bun": "^1.1.0",
+    "@types/node": "^22.0.0",
+    "typebox": "*",
+    "typescript": "^5.6.0"
+  }
+}
