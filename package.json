@@ -1,6 +1,6 @@
 {
   "name": "pi-memkernel",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MemKernel ported to a Pi coding agent extension: a fixed-byte memory store with a U>T>A trust ring, eviction and per-project persistence.",
   "license": "MIT",
   "type": "module",
@@ -35,7 +35,6 @@
     "typecheck": "tsc --noEmit"
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
     "typebox": "*"
   },

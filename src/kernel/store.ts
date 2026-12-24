@@ -1,6 +1,7 @@
 // Five-zone fixed-byte memory store: slot layout, U>T>A trust ring, eviction, transactions and
 // the eight invariants ported from MemKernel cpp/src/mk_store.cpp.
 
+import { diffuseByEntities, logDetSelect, normalizeRelevance } from "./select";
 import {
   computeLayout,
   K_EDGE_ENTRY_BYTES,
@@ -30,6 +31,18 @@ export interface ItemInput {
   owner?: ItemOwner;
   tier?: ItemTier;
   entities?: string[];
+  /** Optional precomputed int8 embedding; defaults to the hashed trigram vector. */
+  vector?: Int8Array;
+}
+
+export interface ScoredHit {
+  id: number;
+  text: string;
+  src: ItemSrc;
+  tier: ItemTier;
+  tokens: number;
+  score: number;
+  vec: Float32Array;
 }
 
 export interface Item {
@@ -449,7 +462,7 @@ export class MemStore {
         dup.lastHit = this.state.turn;
         return dup;
       }
-      return this.insertItem({ text, tokens, src, kind, owner, tier }, input.entities ?? []);
+      return this.insertItem({ text, tokens, src, kind, owner, tier, vector: input.vector }, input.entities ?? []);
     });
     return result;
   }
@@ -463,7 +476,7 @@ export class MemStore {
   }
 
   private insertItem(
-    data: { text: string; tokens: number[]; src: ItemSrc; kind: ItemKind; owner: ItemOwner; tier: ItemTier },
+    data: { text: string; tokens: number[]; src: ItemSrc; kind: ItemKind; owner: ItemOwner; tier: ItemTier; vector?: Int8Array },
     entities: string[],
   ): Item {
     const L = this.layout;
@@ -485,7 +498,8 @@ export class MemStore {
       pageIds.push(pid);
     }
     const idxSlot = this.freeIndex();
-    this.state.index[idxSlot] = { itemId: 0, vec: embed(data.text, L.dim) };
+    const vec = data.vector && data.vector.length === L.dim ? data.vector : embed(data.text, L.dim);
+    this.state.index[idxSlot] = { itemId: 0, vec };
     const item: Item = {
       id: itemSlot,
       text: data.text,
@@ -582,6 +596,7 @@ export class MemStore {
           kind: input.kind ?? existing.kind,
           owner: input.owner ?? existing.owner,
           tier: input.tier ?? existing.tier,
+          vector: input.vector,
         },
         input.entities ?? [],
       );
@@ -595,12 +610,24 @@ export class MemStore {
 
   // ---------------------------------------------------------------- read path
 
-  recall(query: string, budgetTokens?: number): RecallHit[] {
+  entitiesOf(itemId: number): string[] {
+    const names: string[] = [];
+    for (const e of this.state.edges) {
+      if (!e || e.itemId !== itemId) continue;
+      const ent = this.state.ents[e.entId];
+      if (ent) names.push(ent.name);
+    }
+    return names;
+  }
+
+  /** Score every active item against the query, applying one-hop entity diffusion, and return
+   * candidates above the relevance floor, capped at `limit`. */
+  search(query: string, queryVector?: Int8Array, limit = 48): ScoredHit[] {
     const active = this.items();
     if (active.length === 0) return [];
     const qTokens = tokenize(query);
     if (qTokens.length === 0) return [];
-    const qVec = embed(query, this.layout.dim);
+    const qVec = queryVector && queryVector.length === this.layout.dim ? queryVector : embed(query, this.layout.dim);
     const N = active.length;
     const avgLen = active.reduce((sum, it) => sum + it.tokens.length, 0) / N;
     const df = new Map<number, number>();
@@ -608,6 +635,7 @@ export class MemStore {
     const qSet = new Set(tokenIds(qTokens));
     const k1 = 1.2;
     const b = 0.75;
+    const lowerQuery = query.toLowerCase();
 
     const scored = active.map((it) => {
       let bm25 = 0;
@@ -621,46 +649,102 @@ export class MemStore {
       const idx = it.indexSlots.length > 0 ? this.state.index[it.indexSlots[0]] : null;
       const cos = idx ? cosine(qVec, idx.vec) : 0;
       const trust = it.src === "U" ? 1.0 : it.src === "T" ? 0.85 : 0.75;
-      const raw = 0.6 * bm25 + 0.4 * cos * 4;
-      return { it, raw: raw * trust };
+      const raw = (0.6 * bm25 + 0.4 * cos * 4) * trust;
+      return { it, raw, bm25, cos, idx };
     });
-    const max = Math.max(...scored.map((s) => s.raw), 0);
+
+    const queryEntities = new Set(
+      [...new Set(this.state.ents.filter((e): e is Ent => e !== null).map((e) => e.name))].filter(
+        (name) => name.length >= 2 && lowerQuery.includes(name),
+      ),
+    );
+    const diffused = diffuseByEntities(
+      scored.map((x) => x.raw),
+      scored.map((x) => this.entitiesOf(x.it.id)),
+      queryEntities,
+      0.15,
+    );
+    const decorated = scored.map((x, i) => ({ ...x, raw: diffused[i] }));
+    const max = Math.max(...decorated.map((s) => s.raw), 0);
     if (max <= 0) return [];
-    const hits = scored
-      .map(({ it, raw }) => ({
-        item: it,
-        score: Math.exp((raw - max) / max),
-      }))
-      .filter((h) => h.score > 0.02)
-      .sort((a, b2) => b2.score - a.score);
+    return decorated
+      .filter((x) => x.raw > 0 && (x.bm25 > 0 || x.cos >= 0.3))
+      .sort((a, b2) => b2.raw - a.raw)
+      .slice(0, limit)
+      .map((x) => ({
+        id: x.it.id,
+        text: x.it.text,
+        src: x.it.src,
+        tier: x.it.tier,
+        tokens: x.it.tokens.length,
+        score: x.raw,
+        vec: x.idx ? dequantize(x.idx.vec) : new Float32Array(this.layout.dim),
+      }));
+  }
+
+  /** Run the Ring-0 Log-Det subset selection, then fill until the token budget is spent. */
+  trimHits(candidates: ScoredHit[], budgetTokens?: number, k?: number): RecallHit[] {
+    if (candidates.length === 0) return [];
     const budget = budgetTokens ?? this.config.readTokenBudget ?? 1200;
+    const picked = logDetSelect(candidates.map((c) => ({ vec: c.vec, score: c.score })), k ?? 24);
     const out: RecallHit[] = [];
     let used = 0;
-    for (const h of hits) {
-      if (used + h.item.tokens.length > budget) continue;
-      used += h.item.tokens.length;
-      h.item.hits++;
-      h.item.lastHit = this.state.turn;
-      out.push({
-        id: h.item.id,
-        text: h.item.text,
-        src: h.item.src,
-        tier: h.item.tier,
-        score: Number(h.score.toFixed(4)),
-        tokens: h.item.tokens.length,
-      });
+    for (const idx of picked) {
+      const c = candidates[idx];
+      if (used + c.tokens > budget) continue;
+      used += c.tokens;
+      const item = this.get(c.id);
+      if (item) {
+        item.hits++;
+        item.lastHit = this.state.turn;
+      }
+      out.push({ id: c.id, text: c.text, src: c.src, tier: c.tier, score: Number(c.score.toFixed(4)), tokens: c.tokens });
     }
     return out;
+  }
+
+  recall(query: string, budgetTokens?: number, queryVector?: Int8Array): RecallHit[] {
+    const candidates = this.search(query, queryVector);
+    return this.trimHits(candidates, budgetTokens);
+  }
+
+  /** Merge near-duplicate items (cosine >= theta) of the same trust level; keeps the longer text. */
+  consolidate(theta = 0.92): number {
+    return this.txWrite(() => {
+      let merged = 0;
+      const items = this.items();
+      for (let i = 0; i < items.length; i++) {
+        const a = items[i];
+        const aIdx = a.indexSlots.length > 0 ? this.state.index[a.indexSlots[0]] : null;
+        if (!aIdx || !this.get(a.id)) continue;
+        for (let j = i + 1; j < items.length; j++) {
+          const b = items[j];
+          if (b.src !== a.src || !this.get(b.id)) continue;
+          const bIdx = b.indexSlots.length > 0 ? this.state.index[b.indexSlots[0]] : null;
+          if (!bIdx) continue;
+          if (cosine(aIdx.vec, bIdx.vec) < theta) continue;
+          const keepA = a.tokens.length >= b.tokens.length ? a : b;
+          const drop = keepA === a ? b : a;
+          if (this.evict(drop.id)) merged++;
+        }
+      }
+      return merged;
+    });
   }
 
   // ---------------------------------------------------------------- persistence
 
   toJSON(): Snapshot {
+    const state = structuredClone(this.state);
+    // Int8Array does not survive JSON as an array; store the bytes explicitly.
+    for (const entry of state.index) {
+      if (entry) (entry as unknown as { vec: number[] }).vec = Array.from(entry.vec);
+    }
     return {
       version: 1,
       layout: this.layout,
       config: this.config,
-      state: this.state,
+      state,
     };
   }
 
@@ -680,10 +764,26 @@ export class MemStore {
       throw new RangeError("malformed memkernel snapshot state");
     }
     const store = new MemStore(snap.config);
-    store.state = state;
+    const restored = state as unknown as State;
+    for (const entry of restored.index) {
+      if (entry && !(entry.vec instanceof Int8Array)) entry.vec = Int8Array.from(entry.vec as unknown as number[]);
+    }
+    store.state = restored;
     store.verifyInvariants();
     return store;
   }
+}
+
+function dequantize(vec: Int8Array): Float32Array {
+  const out = new Float32Array(vec.length);
+  let sum = 0;
+  for (let i = 0; i < vec.length; i++) {
+    out[i] = vec[i] / 127;
+    sum += out[i] * out[i];
+  }
+  const inv = sum > 0 ? 1 / Math.sqrt(sum) : 0;
+  for (let i = 0; i < out.length; i++) out[i] *= inv;
+  return out;
 }
 
 function normalized(text: string): string {

@@ -4,7 +4,7 @@
 
 MemKernel ported to a Pi extension. Pi re-reads the full conversation on every turn; this extension keeps a separate project memory with a fixed byte size, so old facts survive compaction and don't have to stay in the context window.
 
-Default store is 128 KB, configurable from 32 KB to 4 MB. Everything is TypeScript, no runtime dependencies, no Python, no C++, no model downloads.
+Default store is 128 KB, configurable from 32 KB to 4 MB. Pure TypeScript with no npm dependencies at runtime. Embedding and reranking can come from a local llama.cpp, Ollama or OpenAI-compatible HTTP endpoint; with no endpoint configured it falls back to a built-in hashed character-trigram embedder.
 
 ## Install
 
@@ -20,12 +20,31 @@ pi -e git:github.com/r007b34r/pi-memkernel
 
 Restart Pi or run `/reload` after installing.
 
-## What it does
+## Configuration
+
+| Variable | Default | Meaning |
+|---|---:|---|
+| `PI_MEMKERNEL_BUDGET_KB` | `128` | Store size in KB, clamped to 32–4096; non-finite values fall back to 128 |
+| `PI_MEMKERNEL_READ_TOKENS` | `1200` | Token budget for recalled memory per turn |
+| `PI_MEMKERNEL_DIR` | `~/.pi/agent/memkernel` | Snapshot directory |
+| `PI_MEMKERNEL_EMBED_URL` | unset | OpenAI-compatible base URL, e.g. `http://127.0.0.1:11434/v1` (Ollama) or a llama.cpp server |
+| `PI_MEMKERNEL_EMBED_MODEL` | unset | Model name sent to `/embeddings` |
+| `PI_MEMKERNEL_EMBED_DIM` | `64` hash, `256` HTTP | Matryoshka truncation dimension, 32–1024 |
+| `PI_MEMKERNEL_EMBED_KEY` | unset | Bearer token for the embedding endpoint |
+| `PI_MEMKERNEL_RERANK_URL` | unset | Reranker base URL, calls `/rerank` |
+| `PI_MEMKERNEL_RERANK_MODEL` | unset | Model name sent to `/rerank` |
+| `PI_MEMKERNEL_RERANK_KEY` | unset | Bearer token for the reranker endpoint |
+
+Setting `PI_MEMKERNEL_EMBED_URL` and `PI_MEMKERNEL_EMBED_MODEL` switches the index to real embeddings. Qwen3-Embedding-0.6B returns 1024 dimensions; `PI_MEMKERNEL_EMBED_DIM=256` truncates and renormalizes, which Qwen3 supports natively. A request that fails or times out falls back to the hash vector for that text, so a dead endpoint never breaks a turn.
+
+The reranker takes the fused candidate list, calls `/rerank` with TEI-style `{results:[{index,score}]}`, and blends `0.5 × normalized score + 0.5 × sigmoid(rerank)`. If it fails, the order stays as it was.
+
+## Tools
 
 - `memkernel_remember` stores a user fact, rule or preference. It is tagged `U` and survives eviction longer than anything else.
 - `memkernel_report` stores tool or subagent output as `T`. It can't overwrite a `U` item.
-- `memkernel_recall` searches the store with BM25 plus a character-trigram vector, within a token budget.
-- `memkernel_status` shows item count, pressure, byte layout and the snapshot path.
+- `memkernel_recall` searches the store with BM25 plus embeddings, then runs Log-Det selection and optional reranking within the token budget.
+- `memkernel_status` shows item count, pressure, byte layout, the active embedder/reranker and the snapshot path.
 
 `/memkernel` prints the same status in the TUI.
 
@@ -36,20 +55,10 @@ Hooks:
 | `session_start` | Loads the project snapshot |
 | `before_agent_start` | Recalls against the user prompt, injects a hidden `<memkernel>` message, records the prompt as a `U` event |
 | `tool_result` | Records successful tool output as a `T` buffer item |
-| `agent_end` | Records assistant text as an `A` buffer item |
+| `agent_end` | Records assistant text as an `A` buffer item, then runs consolidation if 20 turns passed and pressure is at the low-water mark |
 | `session_shutdown` | Waits for pending writes |
 
 Recall happens before the current prompt is written, an empty query returns nothing, and recalled hits don't update the hit counter of unrelated items.
-
-## Configuration
-
-| Variable | Default | Meaning |
-|---|---:|---|
-| `PI_MEMKERNEL_BUDGET_KB` | `128` | Store size in KB, clamped to 32–4096; non-finite values fall back to 128 |
-| `PI_MEMKERNEL_READ_TOKENS` | `1200` | Token budget for recalled memory per turn |
-| `PI_MEMKERNEL_DIR` | `~/.pi/agent/memkernel` | Snapshot directory |
-
-Snapshots are JSON files. The name is the project path plus a SHA-256 prefix, so `/tmp/a_b` and `/tmp/a/b` get different files. A snapshot that fails to parse is renamed `.corrupt-<timestamp>` and kept; it is not overwritten.
 
 ## How it works
 
@@ -57,16 +66,16 @@ Snapshots are JSON files. The name is the project path plus a SHA-256 prefix, so
 
 The store has six fixed zones, sized with the same formula as MemKernel's `compute_layout`:
 
-| Zone | Entry size | At 128 KB |
+| Zone | Entry size | At 128 KB, dim 64 |
 |---|---|---:|
 | Page pool | 4 + 16 × 3 = 52 B | 1,374 pages, 71,448 B |
-| Index | 64 + 8 = 72 B | 305 entries, 21,960 B |
+| Index | dim + 8 = 72 B | 305 entries, 21,960 B |
 | Items | 28 B | 474 slots, 13,272 B |
 | Entities | 14 B plus a 15 B name slice | 474 slots, 6,636 B + 7,110 B |
 | Edges | 4 B | 1,627 slots, 6,508 B |
 | Transaction reserve | scales with capacity, capped at 32 KB | 4,096 B |
 
-At 128 KB the layout uses 131,030 of 131,072 bytes, leaving 42 B of slack. The same formula covers 32 KB (324 pages, 112 item slots) up to 4 MB.
+At 128 KB the layout uses 131,030 of 131,072 bytes, leaving 42 B of slack. The index zone keeps a fixed byte share: with `dim=256` it holds 83 slots of 264 B instead of 305 of 72 B, so a 0.6B model's embeddings still fit the same budget. The same formula covers 32 KB (324 pages, 112 item slots) up to 4 MB.
 
 ### Trust
 
@@ -99,17 +108,21 @@ Every write runs in a transaction. `verifyInvariants()` checks eight things afte
 
 ### Retrieval
 
-BM25 runs over Latin words and CJK unigrams and bigrams, with stopwords dropped. The vector is a hashed character-trigram embedding, L2-normalized, quantized to int8 and stored in the index zone at 64 bytes per entry. The two scores fuse as `0.6 × BM25 + 0.4 × cosine × 4`, multiplied by source trust and peak-normalized with an exponential. Hits under the cutoff or over the token budget are dropped.
+1. **Score**: BM25 over Latin words and CJK unigrams and bigrams, plus cosine between the query vector and the item's int8 vector, fused as `0.6 × BM25 + 0.4 × cosine × 4` and multiplied by source trust.
+2. **Entity diffusion**: entity names in the query boost items that share those entities by one hop (+0.15 per shared entity).
+3. **Ring-0 Log-Det selection**: take the top 48 candidates, peak-normalize their scores as `exp((s - s_max) / 0.5)`, and greedily pick vectors that maximize `log(1 + a_j × ‖r_j‖²)`, where `r_j` is the candidate's residual against the already selected span. Near-duplicate memories don't crowd out distinct ones. At most 24 items are selected.
+4. **Reranking**: if a reranker endpoint is configured, its scores blend with the fused score.
+5. **Budget**: fill in pick order until the token budget is spent.
 
-## Credits
+### Consolidation
 
-MemKernel is by [flufy3d](https://github.com/flufy3d) and contributors: https://github.com/flufy3d/MemKernel, MIT licensed. This repo reuses its layout formula, record sizes, trust ring, retention formula and invariants. The original license text is in `LICENSES/MemKernel-MIT.txt`.
+When 20 turns have passed since the last run and pressure is at the low-water mark, `consolidate()` merges items with cosine ≥ 0.92 and the same trust level, keeping the one with more tokens. Cross-trust items are never merged.
 
-## Ported from MemKernel
+## Backends
 
-Ported: `compute_layout`, `default_tx_bytes`, page and record sizes (28-byte item, 14-byte entity, 4-byte edge, 3-byte token), the `U > T > A` rule, the retention formula, the eight invariants, transactional rollback, the fixed byte budget, the per-project store.
+Ported from MemKernel: `compute_layout`, `default_tx_bytes`, record sizes (28-byte item, 14-byte entity, 4-byte edge, 3-byte token), the `U > T > A` rule, the retention formula, the eight invariants, transactional rollback, the fixed byte budget, per-project stores, the Log-Det selection stage, entity diffusion, consolidation and the embedding/reranking split.
 
-Left out: Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B through llama.cpp (this uses BM25 plus a character-trigram vector instead, which ranks worse on long paraphrased memories), the Ring-0 Log-Det selection math, entity diffusion, the nightly consolidator, and the C++ library with CUDA builds.
+Different from MemKernel: the model runtime is an HTTP endpoint instead of an in-process llama.cpp build, so the extension stays dependency-free and works with llama.cpp, Ollama or any OpenAI-compatible server. With no endpoint it uses the hashed character-trigram embedder. The C++ library, CUDA backends and prebuilt wheels are not part of this package.
 
 ## Development
 
@@ -117,11 +130,15 @@ Tests need Bun; type checking needs Node 22+.
 
 ```bash
 bun install
-bun test          # 32 tests
+bun test          # 51 tests
 bun run typecheck
 ```
 
-The tests cover the byte budget under pressure, rollback of an oversized write, trust locking, promotion of a duplicate, eviction priority, empty and unrelated queries, Chinese recall, snapshot round-trips, corrupt snapshot quarantine, and the extension hooks against a stub `ExtensionAPI`.
+The tests cover the byte budget under pressure, rollback of an oversized write, trust locking, promotion of a duplicate, eviction priority, Log-Det selection, entity diffusion, consolidation, empty and unrelated queries, Chinese recall, snapshot round-trips, corrupt snapshot quarantine, dimension-aware layout, embedding and reranking over a local HTTP server, and the extension hooks against a stub `ExtensionAPI`.
+
+## Credits
+
+MemKernel is by [flufy3d](https://github.com/flufy3d) and contributors: https://github.com/flufy3d/MemKernel, MIT licensed. This repo reuses its layout formula, record sizes, trust ring, retention formula and invariants. The original license text is in `LICENSES/MemKernel-MIT.txt`.
 
 ## License
 

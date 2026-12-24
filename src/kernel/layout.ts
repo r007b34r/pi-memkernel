@@ -15,6 +15,7 @@ export const K_BASE_E = 112;
 export const K_BASE_G = 384;
 export const K_BASE_I = 72;
 export const K_BASE_M = 112;
+export const K_REF_DIM = 64;
 export const K_NONE = 0xffff;
 
 export interface LayoutConfig {
@@ -79,9 +80,12 @@ export function computeLayout(cfg: LayoutConfig): Layout {
   const M = Math.min(K_NONE - 1, Math.max(24, scaled(K_BASE_M, avail, cfg.itemMult ?? 1)));
   const pageBytes = K_PAGE_HEADER_BYTES + pageTokens * K_TOKEN_BYTES;
   const indexEntryBytes = dim + K_INDEX_META_BYTES;
+  // Keep the index zone's byte share fixed when dim grows: fewer slots, same budget.
+  const refIndexBytes = I * (K_REF_DIM + K_INDEX_META_BYTES);
+  const effectiveI = Math.max(16, Math.min(I, Math.floor(refIndexBytes / indexEntryBytes)));
   const nameArenaBytes = E * K_NAME_BYTES_PER_ENT;
   const fixed =
-    I * indexEntryBytes +
+    effectiveI * indexEntryBytes +
     M * K_ITEM_ENTRY_BYTES +
     E * K_ENT_ENTRY_BYTES +
     nameArenaBytes +
@@ -91,7 +95,7 @@ export function computeLayout(cfg: LayoutConfig): Layout {
   }
   const P = Math.min(K_NONE - 1, Math.floor((avail - fixed) / pageBytes));
   const pagePoolBytes = P * pageBytes;
-  const indexBytes = I * indexEntryBytes;
+  const indexBytes = effectiveI * indexEntryBytes;
   const itemBytes = M * K_ITEM_ENTRY_BYTES;
   const entBytes = E * K_ENT_ENTRY_BYTES;
   const edgeBytes = G * K_EDGE_ENTRY_BYTES;
@@ -105,7 +109,7 @@ export function computeLayout(cfg: LayoutConfig): Layout {
     dim,
     indexEntryBytes,
     P,
-    I,
+    I: effectiveI,
     M,
     E,
     G,

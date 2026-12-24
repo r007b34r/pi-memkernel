@@ -4,7 +4,7 @@
 
 MemKernel 移植成的 Pi 扩展。Pi 每轮都会把整段对话重读一遍，这个扩展另外存一份固定字节大小的项目记忆，旧事实不会因为压缩丢掉，也不用一直留在上下文窗口里。
 
-存储默认 128 KB，可在 32 KB 到 4 MB 之间设置。纯 TypeScript，没有运行时依赖，不需要 Python、C++，也不下载模型。
+存储默认 128 KB，可在 32 KB 到 4 MB 之间设置。纯 TypeScript，运行时没有 npm 依赖。嵌入和重排可以走本地 llama.cpp、Ollama 或 OpenAI-compatible 的 HTTP 端点；不配置端点时回落到内置的字符三元组哈希向量。
 
 ## 安装
 
@@ -20,12 +20,31 @@ pi -e git:github.com/r007b34r/pi-memkernel
 
 装完重启 Pi 或执行 `/reload`。
 
+## 配置
+
+| 变量 | 默认值 | 含义 |
+|---|---:|---|
+| `PI_MEMKERNEL_BUDGET_KB` | `128` | 存储大小的 KB 数，限制在 32–4096，非数值回落到 128 |
+| `PI_MEMKERNEL_READ_TOKENS` | `1200` | 每轮召回记忆的 token 预算 |
+| `PI_MEMKERNEL_DIR` | `~/.pi/agent/memkernel` | 快照目录 |
+| `PI_MEMKERNEL_EMBED_URL` | 未设置 | OpenAI-compatible 基础地址，如 `http://127.0.0.1:11434/v1`（Ollama）或 llama.cpp 服务 |
+| `PI_MEMKERNEL_EMBED_MODEL` | 未设置 | 发给 `/embeddings` 的模型名 |
+| `PI_MEMKERNEL_EMBED_DIM` | 哈希 64，HTTP 256 | Matryoshka 截断维度，32–1024 |
+| `PI_MEMKERNEL_EMBED_KEY` | 未设置 | 嵌入端点的 Bearer token |
+| `PI_MEMKERNEL_RERANK_URL` | 未设置 | 重排基础地址，调用 `/rerank` |
+| `PI_MEMKERNEL_RERANK_MODEL` | 未设置 | 发给 `/rerank` 的模型名 |
+| `PI_MEMKERNEL_RERANK_KEY` | 未设置 | 重排端点的 Bearer token |
+
+同时设置 `PI_MEMKERNEL_EMBED_URL` 和 `PI_MEMKERNEL_EMBED_MODEL` 就会切到真实嵌入。Qwen3-Embedding-0.6B 输出 1024 维，`PI_MEMKERNEL_EMBED_DIM=256` 会截断再归一化，Qwen3 原生支持这种截断。请求失败或超时时，该条文本回落到哈希向量，端点挂掉不会打断对话。
+
+重排拿到融合后的候选列表，调用 `/rerank`（TEI 风格 `{results:[{index,score}]}`），分数按 `0.5 × 归一化分 + 0.5 × sigmoid(rerank)` 融合；失败时保持原顺序。
+
 ## 工具
 
 - `memkernel_remember` 存用户的事实、规则或偏好，标记为 `U`，在淘汰中留得最久。
 - `memkernel_report` 把工具或子代理的输出存为 `T`，覆盖不了 `U` 条目。
-- `memkernel_recall` 用 BM25 加字符三元组向量检索，受 token 预算限制。
-- `memkernel_status` 显示条目数、压力、字节布局和快照路径。
+- `memkernel_recall` 用 BM25 加嵌入检索，再做 Log-Det 选择和可选重排，受 token 预算限制。
+- `memkernel_status` 显示条目数、压力、字节布局、当前嵌入/重排后端和快照路径。
 
 `/memkernel` 在 TUI 里打印同样的状态。
 
@@ -36,20 +55,10 @@ pi -e git:github.com/r007b34r/pi-memkernel
 | `session_start` | 加载当前项目的快照 |
 | `before_agent_start` | 用用户提问召回，注入一条隐藏的 `<memkernel>` 消息，再把提问记为 `U` 事件 |
 | `tool_result` | 把成功的工具输出记为 `T` 缓冲条目 |
-| `agent_end` | 把助手回复记为 `A` 缓冲条目 |
+| `agent_end` | 把助手回复记为 `A` 缓冲条目；距上次整理满 20 轮且压力到低水位时执行一次合并 |
 | `session_shutdown` | 等待未完成的写入 |
 
 召回发生在当前提问写入存储之前；空查询不返回结果；无关条目的命中计数不会被顺带加上去。
-
-## 配置
-
-| 变量 | 默认值 | 含义 |
-|---|---:|---|
-| `PI_MEMKERNEL_BUDGET_KB` | `128` | 存储大小的 KB 数，限制在 32–4096，非数值回落到 128 |
-| `PI_MEMKERNEL_READ_TOKENS` | `1200` | 每轮召回记忆的 token 预算 |
-| `PI_MEMKERNEL_DIR` | `~/.pi/agent/memkernel` | 快照目录 |
-
-快照是 JSON 文件，文件名是项目路径加 SHA-256 前缀，所以 `/tmp/a_b` 和 `/tmp/a/b` 不会写到同一个文件。解析失败的快照会被重命名为 `.corrupt-<时间戳>` 留着，不会被覆盖。
 
 ## 实现
 
@@ -57,16 +66,16 @@ pi -e git:github.com/r007b34r/pi-memkernel
 
 存储分六个固定区，尺寸计算和 MemKernel 的 `compute_layout` 一致：
 
-| 区 | 单条大小 | 128 KB 时 |
+| 区 | 单条大小 | 128 KB、dim 64 时 |
 |---|---|---:|
 | 页池 | 4 + 16 × 3 = 52 B | 1,374 页，71,448 B |
-| 索引 | 64 + 8 = 72 B | 305 条，21,960 B |
+| 索引 | dim + 8 = 72 B | 305 条，21,960 B |
 | 条目 | 28 B | 474 槽，13,272 B |
 | 实体 | 14 B，另加 15 B 名字区 | 474 槽，6,636 B + 7,110 B |
 | 边 | 4 B | 1,627 槽，6,508 B |
 | 事务预留 | 随容量缩放，上限 32 KB | 4,096 B |
 
-128 KB 时布局占 131,030 / 131,072 字节，余 42 B。同一套公式覆盖 32 KB（324 页、112 条目槽）到 4 MB。
+128 KB 时布局占 131,030 / 131,072 字节，余 42 B。索引区的字节份额固定：`dim=256` 时是 83 个 264 B 的槽，而不是 305 个 72 B 的槽，所以 0.6B 模型的向量也装得进同一份预算。同一套公式覆盖 32 KB（324 页、112 条目槽）到 4 MB。
 
 ### 信任
 
@@ -99,17 +108,21 @@ pi -e git:github.com/r007b34r/pi-memkernel
 
 ### 检索
 
-BM25 对拉丁词和 CJK 单字、二元组分词，停用词丢掉。向量是字符三元组哈希嵌入，L2 归一化后量化成 int8 存进索引区，默认每条 64 字节。两项分数按 `0.6 × BM25 + 0.4 × 余弦 × 4` 合成，乘上来源信任权重，再用指数做峰值归一化。低于阈值或超出 token 预算的命中丢掉。
+1. **打分**：BM25 对拉丁词和 CJK 单字、二元组分词，加上查询向量与条目 int8 向量的余弦，按 `0.6 × BM25 + 0.4 × 余弦 × 4` 融合，再乘来源信任权重。
+2. **实体扩散**：查询里出现的实体名给共享该实体的一跳条目加分（每个共享实体 +0.15）。
+3. **Ring-0 Log-Det 选择**：取前 48 个候选，分数按 `exp((s - s_max) / 0.5)` 峰值归一化，贪心挑选使 `log(1 + a_j × ‖r_j‖²)` 最大的向量，`r_j` 是候选向量对已选张成空间的正交残差。近似重复的记忆挤不掉不同的记忆。最多选 24 条。
+4. **重排**：配置了重排端点时，重排分数与融合分混合。
+5. **预算**：按挑选顺序装入，直到 token 预算用完。
 
-## 致谢
+### 合并整理
 
-MemKernel 的作者是 [flufy3d](https://github.com/flufy3d) 和贡献者：https://github.com/flufy3d/MemKernel，MIT 许可。这个仓库复用了它的布局公式、记录尺寸、信任环、保留权重公式和不变量。原许可文本在 `LICENSES/MemKernel-MIT.txt`。
+距上次整理满 20 轮且压力到低水位时，`consolidate()` 合并余弦 ≥ 0.92 且信任级相同的条目，保留 token 更多的那条。不同信任级之间不合并。
 
-## 和 MemKernel 的差别
+## 后端
 
-移植了：`compute_layout`、`default_tx_bytes`、各记录大小（条目 28 字节、实体 14 字节、边 4 字节、token 3 字节）、`U > T > A` 规则、保留权重公式、八条不变量、事务回滚、固定字节预算和每项目一份存储。
+移植自 MemKernel：`compute_layout`、`default_tx_bytes`、各记录大小（条目 28 字节、实体 14 字节、边 4 字节、token 3 字节）、`U > T > A` 规则、保留权重公式、八条不变量、事务回滚、固定字节预算、每项目一份存储、Log-Det 选择、实体扩散、合并整理以及嵌入/重排拆分。
 
-没移植：llama.cpp 跑的 Qwen3-Embedding-0.6B 和 Qwen3-Reranker-0.6B（这里用 BM25 加字符三元组向量，长句改写类记忆的排序会差一些）、Ring-0 的 Log-Det 选择数学、实体扩散、夜间整理器，以及 C++ 库和 CUDA 构建。
+和 MemKernel 不同的是模型运行方式：这里走 HTTP 端点而不是进程内链 llama.cpp，保持零依赖，能接 llama.cpp、Ollama 或任意 OpenAI-compatible 服务；不配置端点时用字符三元组哈希嵌入。C++ 库、CUDA 后端和预编译 wheel 不在这个包里。
 
 ## 开发
 
@@ -117,11 +130,15 @@ MemKernel 的作者是 [flufy3d](https://github.com/flufy3d) 和贡献者：http
 
 ```bash
 bun install
-bun test          # 32 项测试
+bun test          # 51 项测试
 bun run typecheck
 ```
 
-测试覆盖：压力下的字节预算、超大写入回滚、信任锁、重复条目升级、淘汰优先级、空查询和无关查询、中文召回、快照往返、损坏快照隔离，以及用桩 `ExtensionAPI` 测的扩展钩子。
+测试覆盖：压力下的字节预算、超大写入回滚、信任锁、重复条目升级、淘汰优先级、Log-Det 选择、实体扩散、合并整理、空查询和无关查询、中文召回、快照往返、损坏快照隔离、维度自适应布局、经本地 HTTP 服务的嵌入与重排，以及用桩 `ExtensionAPI` 测的扩展钩子。
+
+## 致谢
+
+MemKernel 的作者是 [flufy3d](https://github.com/flufy3d) 和贡献者：https://github.com/flufy3d/MemKernel，MIT 许可。这个仓库复用了它的布局公式、记录尺寸、信任环、保留权重公式和不变量。原许可文本在 `LICENSES/MemKernel-MIT.txt`。
 
 ## 许可证
 

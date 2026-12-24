@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- Embedding backend: OpenAI-compatible /v1/embeddings over HTTP (llama.cpp, Ollama, OpenAI), Matryoshka truncation via PI_MEMKERNEL_EMBED_DIM, fallback to the built-in hash embedder when the endpoint fails.
+- Reranker backend over HTTP /rerank, blended with the fused score; a failing reranker keeps the original order.
+- Ring-0 Log-Det selection: greedy D-optimal subset choice over candidate vectors instead of a plain score sort.
+- One-hop entity diffusion in retrieval and periodic consolidation of near-duplicate items at the 85% low-water mark.
+- Layout keeps the index zone's byte share when the embedding dimension grows (dim 256 fits 83 slots at 128 KB).
+- 51 tests, including a local HTTP embedding/rerank integration test.
+
 ## 0.1.0
 
 - First release: MemKernel's fixed-byte five-zone store, eight invariants, transactions, U>T>A trust ring and retention-weighted eviction ported to TypeScript.

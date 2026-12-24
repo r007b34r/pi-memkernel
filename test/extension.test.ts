@@ -198,3 +198,67 @@ describe("extension lifecycle", () => {
     expect(notified[0]).toContain("memkernel");
   });
 });
+
+describe("extension with an HTTP embedding backend", () => {
+  test("embeds through the endpoint, reranks, and reports the backend in status", async () => {
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/v1/embeddings") {
+          const body = (await req.json()) as { input: string[] };
+          return Response.json({
+            data: body.input.map((text, index) => ({
+              index,
+              embedding: Array.from({ length: 8 }, (_, k) => ((text.charCodeAt(k % text.length) + k) % 5) + 1),
+            })),
+          });
+        }
+        if (url.pathname === "/v1/rerank") {
+          const body = (await req.json()) as { documents: string[] };
+          return Response.json({
+            results: body.documents.map((doc, index) => ({ index, score: doc.includes("7443") ? 0.95 : 0.05 })),
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    process.env.PI_MEMKERNEL_EMBED_URL = `http://127.0.0.1:${server.port}/v1`;
+    process.env.PI_MEMKERNEL_EMBED_MODEL = "test-embed";
+    process.env.PI_MEMKERNEL_EMBED_DIM = "8";
+    process.env.PI_MEMKERNEL_RERANK_URL = `http://127.0.0.1:${server.port}/v1`;
+    process.env.PI_MEMKERNEL_RERANK_MODEL = "test-rerank";
+    try {
+      const h = makeHarness();
+      piMemKernel(h.pi);
+      const cwd = await mkdtemp(join(tmpdir(), "project-"));
+      const ctx = h.ctx(cwd);
+      await h.emit("session_start", { reason: "startup" }, ctx);
+      await h.tools.get("memkernel_remember")?.execute(
+        "c-1",
+        { text: "staging port is 7443", tier: "core" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const recall = await h.tools.get("memkernel_recall")?.execute(
+        "c-2",
+        { query: "which port" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(recall?.content[0].text).toContain("7443");
+      const status = await h.tools.get("memkernel_status")?.execute("c-3", {}, undefined, undefined, ctx);
+      expect(status?.content[0].text).toContain("http:test-embed");
+      expect(status?.content[0].text).toContain("http-rerank:test-rerank");
+    } finally {
+      delete process.env.PI_MEMKERNEL_EMBED_URL;
+      delete process.env.PI_MEMKERNEL_EMBED_MODEL;
+      delete process.env.PI_MEMKERNEL_EMBED_DIM;
+      delete process.env.PI_MEMKERNEL_RERANK_URL;
+      delete process.env.PI_MEMKERNEL_RERANK_MODEL;
+      server.stop(true);
+    }
+  });
+});

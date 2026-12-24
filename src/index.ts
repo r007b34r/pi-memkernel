@@ -1,23 +1,53 @@
 // Pi extension entry: wires the fixed-byte memory kernel into Pi's session lifecycle, tools and
-// commands. Everything privileged lives in the kernel; this file only translates events.
+// commands. Everything privileged lives in the kernel; this file only translates events and
+// attaches the optional embedding/reranking backends.
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import {
+  HashEmbedder,
+  createEmbedder,
+  createReranker,
+  quantizeInt8,
+  type Embedder,
+  type EmbedderConfig,
+  type Reranker,
+  type RerankerConfig,
+} from "./kernel/embed";
 import { loadStore, saveStore, storePath } from "./kernel/persist";
-import { MemStore, type RecallHit, type StoreConfig } from "./kernel/store";
+import { MemStore, type ItemInput, type RecallHit, type ScoredHit, type StoreConfig } from "./kernel/store";
 
 const TOOL_PREFIX = "memkernel";
 const MAX_TOOL_TEXT = 1200;
+const WAKE_TURNS = 20;
 
-export interface KernelConfig extends StoreConfig {}
+export function embedConfigFromEnv(env: NodeJS.ProcessEnv = process.env): EmbedderConfig {
+  const rawDim = Number(env.PI_MEMKERNEL_EMBED_DIM ?? (env.PI_MEMKERNEL_EMBED_URL && env.PI_MEMKERNEL_EMBED_MODEL ? 256 : 64));
+  const dim = Number.isFinite(rawDim) ? Math.min(1024, Math.max(32, Math.round(rawDim))) : 64;
+  return {
+    url: env.PI_MEMKERNEL_EMBED_URL,
+    model: env.PI_MEMKERNEL_EMBED_MODEL,
+    apiKey: env.PI_MEMKERNEL_EMBED_KEY,
+    dim,
+  };
+}
 
-export function storeConfigFromEnv(env: NodeJS.ProcessEnv = process.env): StoreConfig {
+export function rerankConfigFromEnv(env: NodeJS.ProcessEnv = process.env): RerankerConfig {
+  return {
+    url: env.PI_MEMKERNEL_RERANK_URL,
+    model: env.PI_MEMKERNEL_RERANK_MODEL,
+    apiKey: env.PI_MEMKERNEL_RERANK_KEY,
+  };
+}
+
+export function storeConfigFromEnv(env: NodeJS.ProcessEnv = process.env, dim?: number): StoreConfig {
   const rawKb = Number(env.PI_MEMKERNEL_BUDGET_KB ?? 128);
   const kb = Number.isFinite(rawKb) ? Math.min(4096, Math.max(32, rawKb)) : 128;
   const rawTokens = Number(env.PI_MEMKERNEL_READ_TOKENS ?? 1200);
   const readTokens = Number.isFinite(rawTokens) ? Math.max(64, rawTokens) : 1200;
   return {
     capacityBytes: Math.round(kb * 1024),
+    dim: dim ?? embedConfigFromEnv(env).dim,
     lowWater: 0.85,
     readTokenBudget: readTokens,
     verifyEveryOp: true,
@@ -45,16 +75,63 @@ function contentText(content: unknown): string {
   return parts.join("\n");
 }
 
+function sigmoid(x: number): number {
+  return 1 / (1 + Math.exp(-x));
+}
+
 export default function piMemKernel(pi: ExtensionAPI): void {
-  const config = storeConfigFromEnv();
+  const embedConfig = embedConfigFromEnv();
+  const config = storeConfigFromEnv(process.env, embedConfig.dim);
+  const embedder: Embedder = createEmbedder(embedConfig);
+  const fallback = new HashEmbedder(config.dim ?? 64);
+  const reranker: Reranker | null = createReranker(rerankConfigFromEnv());
   let store = new MemStore(config);
   let cwd = process.cwd();
   let saveChain: Promise<void> = Promise.resolve();
+  let turnsSinceSleep = 0;
 
   const persist = (): void => {
     const snapshot = store;
     const dir = cwd;
     saveChain = saveChain.then(() => saveStore(dir, snapshot)).catch(() => undefined);
+  };
+
+  /** Embed one text with the configured backend; fall back to the hash vector when it fails. */
+  const embedOne = async (text: string): Promise<Int8Array> => {
+    try {
+      const [vec] = await embedder.embed([text]);
+      return quantizeInt8(vec);
+    } catch {
+      return quantizeInt8(await fallback.embed([text]).then((v) => v[0]));
+    }
+  };
+
+  const ingest = async (input: ItemInput): Promise<ItemInput> => {
+    const vector = input.vector ?? (await embedOne(input.text.trim()));
+    return { ...input, vector };
+  };
+
+  const write = async (input: ItemInput) => store.put(await ingest(input));
+
+  const recallAsync = async (query: string, budgetTokens?: number): Promise<RecallHit[]> => {
+    const qVec = await embedOne(query);
+    let candidates: ScoredHit[] = store.search(query, qVec);
+    if (reranker && candidates.length > 0) {
+      try {
+        const scores = await reranker.rerank(
+          query,
+          candidates.map((c) => c.text),
+        );
+        const max = Math.max(...candidates.map((c) => c.score), 1e-9);
+        candidates = candidates.map((c, i) => ({
+          ...c,
+          score: 0.5 * (c.score / max) + 0.5 * sigmoid(scores[i] ?? 0),
+        }));
+      } catch {
+        // A failing reranker leaves the fused BM25 + vector order in place.
+      }
+    }
+    return store.trimHits(candidates, budgetTokens);
   };
 
   const status = (): string => {
@@ -63,8 +140,22 @@ export default function piMemKernel(pi: ExtensionAPI): void {
       `memkernel ${store.count()} items, ${(store.pressure() * 100).toFixed(1)}% pressure`,
       `budget ${Math.round(layout.capacityBytes / 1024)} KB (${layout.layoutBytes} B layout, ${layout.slackBytes} B slack)`,
       `zones P=${layout.P} I=${layout.I} M=${layout.M} E=${layout.E} G=${layout.G}`,
+      `embed ${embedder.name} dim=${layout.dim}${reranker ? `, rerank ${reranker.name}` : ""}`,
       `store ${storePath(cwd)}`,
     ].join("\n");
+  };
+
+  // Optional periodic consolidation when the store is under pressure.
+  const maybeConsolidate = (): void => {
+    turnsSinceSleep++;
+    if (turnsSinceSleep < WAKE_TURNS || store.pressure() < (config.lowWater ?? 0.85)) return;
+    turnsSinceSleep = 0;
+    try {
+      store.consolidate();
+      persist();
+    } catch {
+      // Consolidation is best-effort; a failed merge must not break the turn.
+    }
   };
 
   pi.on("session_start", async (_event, ctx: ExtensionContext) => {
@@ -76,11 +167,11 @@ export default function piMemKernel(pi: ExtensionAPI): void {
     if (event.messageType !== "user" || typeof event.prompt !== "string") return undefined;
     const prompt = event.prompt.trim();
     if (!prompt) return undefined;
-    const hits = store.recall(prompt, config.readTokenBudget);
+    const hits = await recallAsync(prompt, config.readTokenBudget);
     const injected = formatRecall(hits);
     const message = injected ? { customType: "memkernel", content: injected, display: false } : undefined;
     try {
-      store.put({ text: clampText(prompt), src: "U", kind: "episodic", owner: "user", tier: "event" });
+      await write({ text: clampText(prompt), src: "U", kind: "episodic", owner: "user", tier: "event" });
       store.advanceTurn();
       persist();
     } catch {
@@ -94,7 +185,7 @@ export default function piMemKernel(pi: ExtensionAPI): void {
     const text = contentText(event.content);
     if (!text.trim() || event.isError) return undefined;
     try {
-      store.put({ text: `${event.toolName}: ${clampText(text)}`, src: "T", kind: "episodic", owner: "tool", tier: "buffer" });
+      await write({ text: `${event.toolName}: ${clampText(text)}`, src: "T", kind: "episodic", owner: "tool", tier: "buffer" });
       persist();
     } catch {
       // Untrusted tool output is best-effort; never fail the tool call over memory pressure.
@@ -108,11 +199,12 @@ export default function piMemKernel(pi: ExtensionAPI): void {
       const text = contentText(msg.content);
       if (!text.trim()) continue;
       try {
-        store.put({ text: clampText(text), src: "A", kind: "episodic", owner: "assistant", tier: "buffer" });
+        await write({ text: clampText(text), src: "A", kind: "episodic", owner: "assistant", tier: "buffer" });
       } catch {
         // Assistant chatter is the lowest-trust tier and can be dropped under pressure.
       }
     }
+    maybeConsolidate();
     persist();
   });
 
@@ -133,7 +225,7 @@ export default function piMemKernel(pi: ExtensionAPI): void {
       budget: Type.Optional(Type.Number({ description: "Maximum memory tokens to return" })),
     }),
     async execute(_toolCallId, params) {
-      const hits = store.recall(params.query, params.budget ?? config.readTokenBudget);
+      const hits = await recallAsync(params.query, params.budget ?? config.readTokenBudget);
       const text = hits.length === 0 ? "No memory matched." : hits.map((h) => `[${h.src}/${h.tier}] ${h.text}`).join("\n");
       return {
         content: [{ type: "text", text }],
@@ -152,12 +244,14 @@ export default function piMemKernel(pi: ExtensionAPI): void {
     ],
     parameters: Type.Object({
       text: Type.String({ description: "The fact or rule to remember" }),
-      tier: Type.Optional(Type.Union([Type.Literal("core"), Type.Literal("durable"), Type.Literal("event"), Type.Literal("buffer")])),
+      tier: Type.Optional(
+        Type.Union([Type.Literal("core"), Type.Literal("durable"), Type.Literal("event"), Type.Literal("buffer")]),
+      ),
       kind: Type.Optional(Type.Union([Type.Literal("fact"), Type.Literal("episodic"), Type.Literal("style_focus")])),
       entities: Type.Optional(Type.Array(Type.String())),
     }),
     async execute(_toolCallId, params) {
-      const item = store.put({
+      const item = await write({
         text: params.text,
         src: "U",
         kind: params.kind ?? "fact",
@@ -168,7 +262,7 @@ export default function piMemKernel(pi: ExtensionAPI): void {
       store.advanceTurn();
       persist();
       return {
-        content: [{ type: "text", text: `Stored as #${item.id} [U/${item.tier}]` }],
+        content: [{ type: "text", text: `Stored as #${item.id} [${item.src}/${item.tier}]` }],
         details: { id: item.id, pressure: store.pressure() },
       };
     },
@@ -187,7 +281,7 @@ export default function piMemKernel(pi: ExtensionAPI): void {
       task: Type.Optional(Type.String({ description: "What task produced it" })),
     }),
     async execute(_toolCallId, params) {
-      const item = store.put({
+      const item = await write({
         text: params.task ? `${params.task}: ${clampText(params.text)}` : clampText(params.text),
         src: "T",
         kind: "episodic",
@@ -215,6 +309,8 @@ export default function piMemKernel(pi: ExtensionAPI): void {
           items: store.count(),
           pressure: store.pressure(),
           layout: store.layout,
+          embedder: embedder.name,
+          reranker: reranker?.name ?? null,
           storePath: storePath(cwd),
         },
       };
