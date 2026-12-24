@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- Rewritten as a thin wrapper around upstream `memkernel serve`: recall, ingest turn/report, state and auto-start go to the upstream HTTP API; no local reimplementation of the kernel.
+- 7 tests against a local server speaking the upstream serve protocol.
+
 ## 0.4.0
 
 - Local llama.cpp auto-start: when Qwen3 embedding and rerank GGUF files are found, llama-server children are spawned on free loopback ports at session_start and stopped at session_shutdown; explicit URL variables override, PI_MEMKERNEL_LOCAL_LLAMA=0 disables.
