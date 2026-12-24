@@ -101,6 +101,10 @@ Every write runs in a transaction. `verifyInvariants()` checks eight things afte
 
 BM25 runs over Latin words and CJK unigrams and bigrams, with stopwords dropped. The vector is a hashed character-trigram embedding, L2-normalized, quantized to int8 and stored in the index zone at 64 bytes per entry. The two scores fuse as `0.6 × BM25 + 0.4 × cosine × 4`, multiplied by source trust and peak-normalized with an exponential. Hits under the cutoff or over the token budget are dropped.
 
+## Credits
+
+MemKernel is by [flufy3d](https://github.com/flufy3d) and contributors: https://github.com/flufy3d/MemKernel, MIT licensed. This repo reuses its layout formula, record sizes, trust ring, retention formula and invariants. The original license text is in `LICENSES/MemKernel-MIT.txt`.
+
 ## Ported from MemKernel
 
 Ported: `compute_layout`, `default_tx_bytes`, page and record sizes (28-byte item, 14-byte entity, 4-byte edge, 3-byte token), the `U > T > A` rule, the retention formula, the eight invariants, transactional rollback, the fixed byte budget, the per-project store.

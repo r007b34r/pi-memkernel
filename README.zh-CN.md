@@ -101,6 +101,10 @@ pi -e git:github.com/r007b34r/pi-memkernel
 
 BM25 对拉丁词和 CJK 单字、二元组分词，停用词丢掉。向量是字符三元组哈希嵌入，L2 归一化后量化成 int8 存进索引区，默认每条 64 字节。两项分数按 `0.6 × BM25 + 0.4 × 余弦 × 4` 合成，乘上来源信任权重，再用指数做峰值归一化。低于阈值或超出 token 预算的命中丢掉。
 
+## 致谢
+
+MemKernel 的作者是 [flufy3d](https://github.com/flufy3d) 和贡献者：https://github.com/flufy3d/MemKernel，MIT 许可。这个仓库复用了它的布局公式、记录尺寸、信任环、保留权重公式和不变量。原许可文本在 `LICENSES/MemKernel-MIT.txt`。
+
 ## 和 MemKernel 的差别
 
 移植了：`compute_layout`、`default_tx_bytes`、各记录大小（条目 28 字节、实体 14 字节、边 4 字节、token 3 字节）、`U > T > A` 规则、保留权重公式、八条不变量、事务回滚、固定字节预算和每项目一份存储。
