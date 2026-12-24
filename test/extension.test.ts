@@ -83,6 +83,8 @@ describe("storeConfigFromEnv", () => {
     expect(storeConfigFromEnv({} as NodeJS.ProcessEnv).capacityBytes).toBe(128 * 1024);
     expect(storeConfigFromEnv({ PI_MEMKERNEL_BUDGET_KB: "32" } as NodeJS.ProcessEnv).capacityBytes).toBe(32 * 1024);
     expect(storeConfigFromEnv({ PI_MEMKERNEL_BUDGET_KB: "1" } as NodeJS.ProcessEnv).capacityBytes).toBe(32 * 1024);
+    expect(storeConfigFromEnv({ PI_MEMKERNEL_BUDGET_KB: "99999" } as NodeJS.ProcessEnv).capacityBytes).toBe(4096 * 1024);
+    expect(storeConfigFromEnv({ PI_MEMKERNEL_BUDGET_KB: "Infinity" } as NodeJS.ProcessEnv).capacityBytes).toBe(128 * 1024);
   });
 });
 

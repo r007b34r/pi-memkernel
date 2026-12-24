@@ -57,6 +57,30 @@ describe("trust ring U > T > A", () => {
     expect(kept).toBe(true);
   });
 
+  test("a later user assertion promotes an existing assistant duplicate", () => {
+    const store = new MemStore(small);
+    const low = store.put({ text: "backups run at 02:00", src: "A", tier: "buffer" });
+    const promoted = store.put({ text: "backups run at 02:00", src: "U", tier: "core" });
+    expect(promoted.id).toBe(low.id);
+    expect(promoted.src).toBe("U");
+    expect(promoted.tier).toBe("core");
+  });
+
+  test("aged or hot buffer items still evict before a user core rule", () => {
+    const store = new MemStore(small);
+    store.put({ text: "production port is 8443 forever", src: "U", tier: "core" });
+    for (let i = 0; i < 3000; i++) store.advanceTurn();
+    const kept = store.put({ text: "assistant hot chatter about ports", src: "A", tier: "buffer" });
+    for (let i = 0; i < 100; i++) store.recall("assistant hot chatter");
+    const before = store.count();
+    while (store.count() === before && store.evictOne()) {
+      // evict until one item is dropped
+    }
+    expect(store.count()).toBeLessThan(before);
+    expect(store.items().some((it) => it.id === kept.id)).toBe(false);
+    expect(store.items().some((it) => it.src === "U" && it.tier === "core")).toBe(true);
+  });
+
   test("retention weight orders source and tier", () => {
     expect(retentionWeight("U", "core", 0, 0)).toBeGreaterThan(retentionWeight("T", "core", 0, 0));
     expect(retentionWeight("T", "core", 0, 0)).toBeGreaterThan(retentionWeight("A", "core", 0, 0));
@@ -73,6 +97,15 @@ describe("recall", () => {
     expect(hits.length).toBeGreaterThan(0);
     expect(hits[0].text).toContain("7443");
     expect(hits[0].src).toBe("U");
+  });
+
+  test("empty or unrelated queries return nothing and do not bump hits", () => {
+    const store = new MemStore(small);
+    const item = store.put({ text: "staging port is 7443", src: "U", tier: "core" });
+    expect(store.recall("??", 200)).toEqual([]);
+    expect(store.get(item.id)?.hits).toBe(0);
+    const tagged = store.put({ text: "produce delivery schedule", src: "T", tier: "event" });
+    expect(store.recall("zebra penguin", 200).some((h) => h.id === tagged.id)).toBe(false);
   });
 
   test("respects the token budget", () => {
@@ -116,6 +149,9 @@ describe("persistence", () => {
 
   test("rejects a snapshot that is not a memkernel file", () => {
     expect(() => MemStore.fromJSON({ hello: "world" })).toThrow(RangeError);
+    expect(() =>
+      MemStore.fromJSON({ version: 1, config: small, state: { items: [], pages: [], index: [], ents: [], edges: [], nameUsed: 0, turn: 0 } }),
+    ).toThrow();
   });
 
   test("invariants catch a corrupted page chain", () => {

@@ -99,6 +99,7 @@ export class SourceLockError extends Error {}
 export class BudgetError extends Error {}
 
 const SRC_RANK: Record<ItemSrc, number> = { U: 3, T: 2, A: 1 };
+const TIER_RANK: Record<ItemTier, number> = { buffer: 0, event: 1, durable: 2, core: 3 };
 const LEXICAL_SPLIT = /[^\p{L}\p{N}]+/u;
 const STOP = new Set(
   "the a an in on at to for of and or is was are were be been with by from as that this it he she they his her their about into up out if not no yes had has have did do does would could should will can may might very just also more most some any all both each other than then when where who what which how why because while during before after since until".split(
@@ -254,10 +255,14 @@ export class MemStore {
   verifyInvariants(): void {
     const L = this.layout;
     const s = this.state;
-    // 1. physical byte budget
+    // 1. physical byte budget: the zone arrays have the layout's exact sizes and occupy at most the usable budget
     if (this.bufferBytes() !== L.layoutBytes || L.layoutBytes > L.capacityBytes) {
       throw new InvariantError("byte budget mismatch");
     }
+    if (s.items.length !== L.M || s.pages.length !== L.P || s.index.length !== L.I || s.ents.length !== L.E || s.edges.length !== L.G) {
+      throw new InvariantError("zone array length mismatch");
+    }
+    if (this.usedBytes() > L.layoutBytes - L.txBytes) throw new InvariantError("used bytes exceed usable budget");
     // 2. page chains: acyclic, unshared, exact token counts
     const usedPage = new Set<number>();
     let styleCount = 0;
@@ -321,7 +326,7 @@ export class MemStore {
       if (!ent) continue;
       if ((degrees.get(entId) ?? 0) !== ent.degree) throw new InvariantError("entity degree mismatch");
     }
-    // 7. free items hold no pages or index slots
+    // 7. active items hold pages and index slots; orphan pages and index slots are rejected above
     for (const it of s.items) {
       if (!it) continue;
       if (it.pages.length === 0 || it.indexSlots.length === 0) throw new InvariantError("active item lacks pages");
@@ -433,6 +438,13 @@ export class MemStore {
         if (SRC_RANK[src] < SRC_RANK[dup.src]) {
           throw new SourceLockError(`item ${dup.id} is ${dup.src} and cannot be rewritten by ${src}`);
         }
+        if (SRC_RANK[src] > SRC_RANK[dup.src]) {
+          // A stronger source promotes the same statement instead of duplicating it.
+          dup.src = src;
+          dup.owner = owner;
+          dup.tier = tier;
+          dup.kind = kind;
+        }
         dup.hits++;
         dup.lastHit = this.state.turn;
         return dup;
@@ -513,15 +525,17 @@ export class MemStore {
     return pagesNeeded <= freePages && freeIndex >= 1 && freeItems >= 1 && this.state.edges.some((e) => e === null);
   }
 
-  /** Evict the lowest-retention item. U CORE items go last; nothing else is protected. */
+  /** Evict the lowest-priority item: trust U > T > A first, then tier, then retention score. */
   evictOne(): boolean {
     const active = this.items();
     if (active.length === 0) return false;
     const scored = active.map((it) => ({
       it,
+      srcRank: SRC_RANK[it.src],
+      tierRank: TIER_RANK[it.tier],
       score: retentionWeight(it.src, it.tier, it.hits, this.state.turn - it.lastHit),
     }));
-    scored.sort((a, b) => a.score - b.score);
+    scored.sort((a, b) => a.srcRank - b.srcRank || a.tierRank - b.tierRank || a.score - b.score);
     const victim = scored[0].it;
     return this.evict(victim.id);
   }
@@ -585,6 +599,7 @@ export class MemStore {
     const active = this.items();
     if (active.length === 0) return [];
     const qTokens = tokenize(query);
+    if (qTokens.length === 0) return [];
     const qVec = embed(query, this.layout.dim);
     const N = active.length;
     const avgLen = active.reduce((sum, it) => sum + it.tokens.length, 0) / N;
@@ -609,13 +624,14 @@ export class MemStore {
       const raw = 0.6 * bm25 + 0.4 * cos * 4;
       return { it, raw: raw * trust };
     });
-    const max = Math.max(...scored.map((s) => s.raw), 1e-9);
+    const max = Math.max(...scored.map((s) => s.raw), 0);
+    if (max <= 0) return [];
     const hits = scored
       .map(({ it, raw }) => ({
         item: it,
-        score: Math.exp((raw - max) / Math.max(max, 1e-9)),
+        score: Math.exp((raw - max) / max),
       }))
-      .filter((h) => h.score > 0.01)
+      .filter((h) => h.score > 0.02)
       .sort((a, b2) => b2.score - a.score);
     const budget = budgetTokens ?? this.config.readTokenBudget ?? 1200;
     const out: RecallHit[] = [];
@@ -651,8 +667,20 @@ export class MemStore {
   static fromJSON(raw: unknown): MemStore {
     const snap = raw as Partial<Snapshot> | null;
     if (!snap || snap.version !== 1 || !snap.config || !snap.state) throw new RangeError("not a memkernel snapshot");
+    const state = snap.state;
+    if (
+      !Array.isArray(state.items) ||
+      !Array.isArray(state.pages) ||
+      !Array.isArray(state.index) ||
+      !Array.isArray(state.ents) ||
+      !Array.isArray(state.edges) ||
+      typeof state.nameUsed !== "number" ||
+      typeof state.turn !== "number"
+    ) {
+      throw new RangeError("malformed memkernel snapshot state");
+    }
     const store = new MemStore(snap.config);
-    store.state = snap.state;
+    store.state = state;
     store.verifyInvariants();
     return store;
   }

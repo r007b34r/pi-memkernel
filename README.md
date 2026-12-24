@@ -26,7 +26,7 @@ Restart Pi or `/reload` afterwards.
 
 | Variable | Default | Meaning |
 |---|---:|---|
-| `PI_MEMKERNEL_BUDGET_KB` | `128` | Fixed byte budget of the store, clamped to 32–4096 KB |
+| `PI_MEMKERNEL_BUDGET_KB` | `128` | Fixed byte budget of the store, clamped to 32–4096 KB (non-finite values fall back to 128) |
 | `PI_MEMKERNEL_READ_TOKENS` | `1200` | Token budget for recalled memory per turn |
 | `PI_MEMKERNEL_DIR` | `~/.pi/agent/memkernel` | Where per-project snapshots live |
 
@@ -56,7 +56,7 @@ The store mirrors MemKernel's zones and sizing:
 capacity = page pool + index + items + entities + name arena + edges + tx reserve
 ```
 
-`verifyInvariants()` enforces the eight invariants after every write (the transaction rolls back on failure): byte budget, acyclic unshared page chains with exact token counts, dense index references, name arena bounds, canonical entity ids, edge endpoints/degrees, no leaked slots on free items, and a single style-focus item.
+`verifyInvariants()` enforces the eight invariants after every write (the transaction rolls back on failure): byte budget including zone array sizes, acyclic unshared page chains with exact token counts, dense index references, name arena bounds, canonical entity ids, edge endpoints/degrees, active items own pages and index slots (no orphan pages/slots), and a single style-focus item.
 
 ## Retrieval
 
@@ -66,7 +66,7 @@ MemKernel uses Qwen3-Embedding-0.6B + Qwen3-Reranker-0.6B through llama.cpp. Thi
 
 ```bash
 bun install
-bun test        # 24 tests: layout, store, trust, eviction, recall, persistence, extension
+bun test        # 31 tests: layout, store, trust, eviction, recall, persistence, extension
 bun run typecheck
 ```
 

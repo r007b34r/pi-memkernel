@@ -12,8 +12,10 @@ const MAX_TOOL_TEXT = 1200;
 export interface KernelConfig extends StoreConfig {}
 
 export function storeConfigFromEnv(env: NodeJS.ProcessEnv = process.env): StoreConfig {
-  const kb = Math.max(32, Number(env.PI_MEMKERNEL_BUDGET_KB ?? 128) || 128);
-  const readTokens = Math.max(64, Number(env.PI_MEMKERNEL_READ_TOKENS ?? 1200) || 1200);
+  const rawKb = Number(env.PI_MEMKERNEL_BUDGET_KB ?? 128);
+  const kb = Number.isFinite(rawKb) ? Math.min(4096, Math.max(32, rawKb)) : 128;
+  const rawTokens = Number(env.PI_MEMKERNEL_READ_TOKENS ?? 1200);
+  const readTokens = Number.isFinite(rawTokens) ? Math.max(64, rawTokens) : 1200;
   return {
     capacityBytes: Math.round(kb * 1024),
     lowWater: 0.85,
