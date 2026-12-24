@@ -34,6 +34,9 @@ Restart Pi or run `/reload` after installing.
 | `PI_MEMKERNEL_RERANK_URL` | unset | Reranker base URL, calls `/rerank` |
 | `PI_MEMKERNEL_RERANK_MODEL` | unset | Model name sent to `/rerank` |
 | `PI_MEMKERNEL_RERANK_KEY` | unset | Bearer token for the reranker endpoint |
+| `PI_MEMKERNEL_EXTRACT_URL` | unset | OpenAI-compatible chat base URL used to extract facts after each turn |
+| `PI_MEMKERNEL_EXTRACT_MODEL` | unset | Extraction model name |
+| `PI_MEMKERNEL_EXTRACT_KEY` | unset | Bearer token for the extraction model |
 
 Setting `PI_MEMKERNEL_EMBED_URL` and `PI_MEMKERNEL_EMBED_MODEL` switches the index to real embeddings. Qwen3-Embedding-0.6B returns 1024 dimensions; `PI_MEMKERNEL_EMBED_DIM=256` truncates and renormalizes, which Qwen3 supports natively. A request that fails or times out falls back to the hash vector for that text, so a dead endpoint never breaks a turn.
 
@@ -118,9 +121,19 @@ Every write runs in a transaction. `verifyInvariants()` checks eight things afte
 
 When 20 turns have passed since the last run and pressure is at the low-water mark, `consolidate()` merges items with cosine ≥ 0.92 and the same trust level, keeping the one with more tokens. Cross-trust items are never merged.
 
+## Fact extraction
+
+With `PI_MEMKERNEL_EXTRACT_URL` and `PI_MEMKERNEL_EXTRACT_MODEL` set, each turn is sent to the chat model with a JSON-only prompt and the raw turn is not stored. The reply is parsed into `add` / `supersede` facts; full-width quotes from the model are normalized first. Before a fact reaches the store:
+
+- every port, path and error code in the fact must appear in the source turn, otherwise the fact is dropped;
+- any four-digit year must be within ±5 years of the current year;
+- user-turn facts are written as `U`, tool facts as `T`, and a lower-trust supersede is rejected by the store.
+
+An invalid JSON reply increments the write-error counter and is reported in `memkernel_status`. After 20 turns under low-water pressure, consolidation asks the model to merge near-duplicate clusters (cosine ≥ 0.88, same trust) into one statement; without an extraction model it falls back to the deterministic cosine merge.
+
 ## Backends
 
-Ported from MemKernel: `compute_layout`, `default_tx_bytes`, record sizes (28-byte item, 14-byte entity, 4-byte edge, 3-byte token), the `U > T > A` rule, the retention formula, the eight invariants, transactional rollback, the fixed byte budget, per-project stores, the Log-Det selection stage, entity diffusion, consolidation and the embedding/reranking split.
+Ported from MemKernel: `compute_layout`, `default_tx_bytes`, record sizes (28-byte item, 14-byte entity, 4-byte edge, 3-byte token), the `U > T > A` rule, the retention formula, the eight invariants, transactional rollback, the fixed byte budget, per-project stores, the Log-Det selection stage, entity diffusion, consolidation, LLM fact extraction with calendar-anchor and literal provenance checks, and the embedding/reranking split.
 
 Different from MemKernel: the model runtime is an HTTP endpoint instead of an in-process llama.cpp build, so the extension stays dependency-free and works with llama.cpp, Ollama or any OpenAI-compatible server. With no endpoint it uses the hashed character-trigram embedder. The C++ library, CUDA backends and prebuilt wheels are not part of this package.
 
@@ -157,11 +170,11 @@ Tests need Bun; type checking needs Node 22+.
 
 ```bash
 bun install
-bun test          # 51 tests
+bun test          # 63 tests
 bun run typecheck
 ```
 
-The tests cover the byte budget under pressure, rollback of an oversized write, trust locking, promotion of a duplicate, eviction priority, Log-Det selection, entity diffusion, consolidation, empty and unrelated queries, Chinese recall, snapshot round-trips, corrupt snapshot quarantine, dimension-aware layout, embedding and reranking over a local HTTP server, and the extension hooks against a stub `ExtensionAPI`.
+The tests cover the byte budget under pressure, rollback of an oversized write, trust locking, promotion of a duplicate, eviction priority, Log-Det selection, entity diffusion, consolidation, empty and unrelated queries, Chinese recall, snapshot round-trips, corrupt snapshot quarantine, dimension-aware layout, embedding and reranking over a local HTTP server, extraction provenance and calendar anchors against a local chat server, and the extension hooks against a stub `ExtensionAPI`.
 
 ## Credits
 

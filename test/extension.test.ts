@@ -262,3 +262,60 @@ describe("extension with an HTTP embedding backend", () => {
     }
   });
 });
+
+describe("extension with an extraction model", () => {
+  test("agent_end extracts a validated fact into the store", async () => {
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/v1/chat/completions") {
+          return Response.json({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    facts: [
+                      { op: "add", text: "staging 端口是 7443", tier: "core" },
+                      { op: "add", text: "端口 9999 也是 staging", tier: "core" },
+                    ],
+                  }),
+                },
+              },
+            ],
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    process.env.PI_MEMKERNEL_EXTRACT_URL = `http://127.0.0.1:${server.port}/v1`;
+    process.env.PI_MEMKERNEL_EXTRACT_MODEL = "stub";
+    try {
+      const h = makeHarness();
+      piMemKernel(h.pi);
+      const cwd = await mkdtemp(join(tmpdir(), "project-"));
+      const ctx = h.ctx(cwd);
+      await h.emit("session_start", { reason: "startup" }, ctx);
+      await h.emit("before_agent_start", { messageType: "user", prompt: "the staging port is 7443", systemPrompt: "" }, ctx);
+      await h.emit("agent_end", {
+        messages: [{ role: "assistant", content: [{ type: "text", text: "noted" }] }],
+      }, ctx);
+      const recall = await h.tools.get("memkernel_recall")?.execute(
+        "x-1",
+        { query: "staging 端口" },
+        undefined,
+        undefined,
+        ctx,
+      );
+      expect(recall?.content[0].text).toContain("端口是 7443");
+      expect(recall?.content[0].text).not.toContain("9999");
+      const status = await h.tools.get("memkernel_status")?.execute("x-2", {}, undefined, undefined, ctx);
+      expect((status?.details as { items: number }).items).toBe(1);
+      expect((status?.details as { extractor: string }).extractor).toBe("stub");
+    } finally {
+      delete process.env.PI_MEMKERNEL_EXTRACT_URL;
+      delete process.env.PI_MEMKERNEL_EXTRACT_MODEL;
+      server.stop(true);
+    }
+  });
+});

@@ -1,7 +1,7 @@
 // Five-zone fixed-byte memory store: slot layout, U>T>A trust ring, eviction, transactions and
 // the eight invariants ported from MemKernel cpp/src/mk_store.cpp.
 
-import { diffuseByEntities, logDetSelect, normalizeRelevance } from "./select";
+import { diffuseByEntities, logDetSelect } from "./select";
 import {
   computeLayout,
   K_EDGE_ENTRY_BYTES,
@@ -609,6 +609,13 @@ export class MemStore {
   }
 
   // ---------------------------------------------------------------- read path
+
+  /** Stored int8 embedding of an item, or null when it has no index slot. */
+  indexVector(itemId: number): Int8Array | null {
+    const item = this.get(itemId);
+    if (!item || item.indexSlots.length === 0) return null;
+    return this.state.index[item.indexSlots[0]]?.vec ?? null;
+  }
 
   entitiesOf(itemId: number): string[] {
     const names: string[] = [];

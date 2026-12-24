@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- Background fact extraction: turns are sent to an OpenAI-compatible chat model (`PI_MEMKERNEL_EXTRACT_URL/MODEL/KEY`) and parsed into add/supersede facts; raw turns are not stored while an extractor is configured.
+- Provenance checks before a fact enters the store: invented ports, paths and error codes are dropped, years must be within ±5 years of the current year, full-width quotes normalized.
+- Write-error counter exposed in `memkernel_status`.
+- LLM-assisted consolidation for near-duplicate clusters (cosine >= 0.88, same trust), falling back to the deterministic merge.
+- 63 tests.
+
 ## 0.2.1
 
 - Reranker accepts llama.cpp's `relevance_score` field as well as `score`.

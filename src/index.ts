@@ -14,6 +14,7 @@ import {
   type Reranker,
   type RerankerConfig,
 } from "./kernel/embed";
+import { applyFacts, consolidateWithLlm, extractConfigFromEnv, extractFromTurn } from "./kernel/extract";
 import { loadStore, saveStore, storePath } from "./kernel/persist";
 import { MemStore, type ItemInput, type RecallHit, type ScoredHit, type StoreConfig } from "./kernel/store";
 
@@ -85,10 +86,14 @@ export default function piMemKernel(pi: ExtensionAPI): void {
   const embedder: Embedder = createEmbedder(embedConfig);
   const fallback = new HashEmbedder(config.dim ?? 64);
   const reranker: Reranker | null = createReranker(rerankConfigFromEnv());
+  const extractConfig = extractConfigFromEnv();
   let store = new MemStore(config);
   let cwd = process.cwd();
   let saveChain: Promise<void> = Promise.resolve();
   let turnsSinceSleep = 0;
+  let writeErrors = 0;
+  let lastUser = "";
+  let lastToolText = "";
 
   const persist = (): void => {
     const snapshot = store;
@@ -141,20 +146,49 @@ export default function piMemKernel(pi: ExtensionAPI): void {
       `budget ${Math.round(layout.capacityBytes / 1024)} KB (${layout.layoutBytes} B layout, ${layout.slackBytes} B slack)`,
       `zones P=${layout.P} I=${layout.I} M=${layout.M} E=${layout.E} G=${layout.G}`,
       `embed ${embedder.name} dim=${layout.dim}${reranker ? `, rerank ${reranker.name}` : ""}`,
+      `extract ${extractConfig.url && extractConfig.model ? `${extractConfig.model}` : "off"}${writeErrors ? `, write errors ${writeErrors}` : ""}`,
       `store ${storePath(cwd)}`,
     ].join("\n");
   };
 
   // Optional periodic consolidation when the store is under pressure.
-  const maybeConsolidate = (): void => {
+  const maybeConsolidate = async (): Promise<void> => {
     turnsSinceSleep++;
     if (turnsSinceSleep < WAKE_TURNS || store.pressure() < (config.lowWater ?? 0.85)) return;
     turnsSinceSleep = 0;
     try {
-      store.consolidate();
+      if (extractConfig.url && extractConfig.model) {
+        await consolidateWithLlm(extractConfig, store);
+      } else {
+        store.consolidate();
+      }
       persist();
     } catch {
       // Consolidation is best-effort; a failed merge must not break the turn.
+    }
+  };
+
+  const extractAndApply = async (assistantText: string): Promise<void> => {
+    if (!extractConfig.url || !extractConfig.model) return;
+    if (!lastUser && !assistantText) return;
+    const turn = { user: lastUser, assistant: assistantText, toolText: lastToolText || undefined };
+    lastToolText = "";
+    const existing = store.items().filter((it) => it.kind === "fact").map((it) => it.text);
+    const result = await extractFromTurn(extractConfig, turn, existing, new Date().getFullYear());
+    if (process.env.PI_MEMKERNEL_DEBUG) {
+      process.stderr.write(`[memkernel] extract facts=${result.facts.length} dropped=${result.dropped} error=${result.error ?? ""}\n`);
+    }
+    if (result.error) {
+      writeErrors++;
+      return;
+    }
+    if (result.facts.length === 0) return;
+    const src = lastUser.trim() ? "U" : "A";
+    const owner = lastUser.trim() ? "user" : "assistant";
+    try {
+      applyFacts(store, result.facts, src, owner, `${turn.user}\n${turn.assistant}\n${turn.toolText ?? ""}`);
+    } catch {
+      writeErrors++;
     }
   };
 
@@ -167,11 +201,16 @@ export default function piMemKernel(pi: ExtensionAPI): void {
     if (event.messageType !== "user" || typeof event.prompt !== "string") return undefined;
     const prompt = event.prompt.trim();
     if (!prompt) return undefined;
+    lastUser = prompt;
     const hits = await recallAsync(prompt, config.readTokenBudget);
     const injected = formatRecall(hits);
     const message = injected ? { customType: "memkernel", content: injected, display: false } : undefined;
     try {
-      await write({ text: clampText(prompt), src: "U", kind: "episodic", owner: "user", tier: "event" });
+      // With an extractor configured, the raw turn is only a source for fact extraction;
+      // without one it is stored directly as a U event.
+      if (!(extractConfig.url && extractConfig.model)) {
+        await write({ text: clampText(prompt), src: "U", kind: "episodic", owner: "user", tier: "event" });
+      }
       store.advanceTurn();
       persist();
     } catch {
@@ -186,6 +225,7 @@ export default function piMemKernel(pi: ExtensionAPI): void {
     if (!text.trim() || event.isError) return undefined;
     try {
       await write({ text: `${event.toolName}: ${clampText(text)}`, src: "T", kind: "episodic", owner: "tool", tier: "buffer" });
+      lastToolText = clampText(text).slice(0, 4000);
       persist();
     } catch {
       // Untrusted tool output is best-effort; never fail the tool call over memory pressure.
@@ -194,17 +234,22 @@ export default function piMemKernel(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_end", async (event) => {
+    let assistantText = "";
     for (const msg of event.messages) {
       if (!msg || typeof msg !== "object" || msg.role !== "assistant") continue;
       const text = contentText(msg.content);
       if (!text.trim()) continue;
-      try {
-        await write({ text: clampText(text), src: "A", kind: "episodic", owner: "assistant", tier: "buffer" });
-      } catch {
-        // Assistant chatter is the lowest-trust tier and can be dropped under pressure.
+      assistantText = text;
+      if (!(extractConfig.url && extractConfig.model)) {
+        try {
+          await write({ text: clampText(text), src: "A", kind: "episodic", owner: "assistant", tier: "buffer" });
+        } catch {
+          // Assistant chatter is the lowest-trust tier and can be dropped under pressure.
+        }
       }
     }
-    maybeConsolidate();
+    await extractAndApply(assistantText);
+    await maybeConsolidate();
     persist();
   });
 
@@ -311,6 +356,8 @@ export default function piMemKernel(pi: ExtensionAPI): void {
           layout: store.layout,
           embedder: embedder.name,
           reranker: reranker?.name ?? null,
+          extractor: extractConfig.url && extractConfig.model ? extractConfig.model : null,
+          writeErrors,
           storePath: storePath(cwd),
         },
       };
