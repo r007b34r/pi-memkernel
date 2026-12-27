@@ -2,11 +2,12 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import piMemKernel, { formatRecall } from "../src/index";
+import piMemKernel, { formatRecall, install } from "../src/index";
 import { MemKernelClient, projectId, serviceConfigFromEnv } from "../src/service";
+import { parseOptions } from "../src/options";
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 
@@ -93,6 +94,19 @@ afterAll(() => {
 });
 
 describe("serviceConfigFromEnv", () => {
+  test("rejects ambiguous settings instead of silently enabling capture", () => {
+    expect(parseOptions({}).policy).toBe("curated");
+    for (const value of [{ policy: "auto" }, { recall: { minScore: 2 } }, { retention: { userDays: 0 } },
+      { privacy: { captureAssistant: "false" } }, { retention: { typo: 3 } }, { backend: "local", policy: "automatic" }]) {
+      expect(() => parseOptions(value)).toThrow();
+    }
+  });
+
+  test("an explicit local backend wins over old service environment settings", () => {
+    const cfg = serviceConfigFromEnv({ MEMKERNEL_URL: base, MEMKERNEL_PYTHON: process.execPath } as NodeJS.ProcessEnv, parseOptions({backend:"local"}));
+    expect(cfg.localPython).toBe(process.execPath);
+  });
+
   test("reads URL, port and clamps capacity", () => {
     const cfg = serviceConfigFromEnv({
       MEMKERNEL_URL: base,
@@ -112,9 +126,18 @@ describe("serviceConfigFromEnv", () => {
 });
 
 describe("formatRecall", () => {
+  test("drops credentials, stale, duplicate, low-score and non-user records", () => {
+    const user = { src: "U", score: 0.95, text: "端口:7443" };
+    const items = [user, { ...user, text: "端口：7443。" }, { ...user, text: "password=example" },
+      { ...user, superseded: true, text: "old" }, { ...user, text: "weak", score: 0.2 },
+      { ...user, src: "T", text: "logs" }, { ...user, src: "A", text: "assistant" }];
+    const text = formatRecall({ items, profile: [], failing: false }, "端口");
+    expect(text.split("\n").filter(l => l.startsWith("-"))).toEqual(["- [U] 端口:7443"]);
+    expect(text).not.toContain("password");
+  });
   test("renders empty and non-empty responses", () => {
     expect(formatRecall({ items: [], profile: [], failing: false })).toBe("");
-    const text = formatRecall({ items: [{ text: "port 7443", src: "U" }], profile: [], failing: false });
+    const text = formatRecall({ items: [{ text: "port 7443", src: "U" }], profile: [], failing: false }, "port");
     expect(text).toContain("<memkernel>");
     expect(text).toContain("[U] port 7443");
   });
@@ -124,7 +147,7 @@ describe("MemKernelClient", () => {
   test("connects, recalls and ingests through the upstream API", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pmk-data-"));
     await writeFile(join(dir, "token"), token, "utf8");
-    const client = await MemKernelClient.connect({ ...serviceConfigFromEnv({} as NodeJS.ProcessEnv), url: base, dataDir: dir });
+    const client = await MemKernelClient.connect(serviceConfigFromEnv({ MEMKERNEL_URL: base, MEMKERNEL_DATA_DIR: dir } as NodeJS.ProcessEnv));
     const res = await client.recall("proj", "staging port");
     expect(res.items[0].text).toContain("7443");
     const pending = await client.ingestTurn("proj", "user text", "assistant text");
@@ -135,26 +158,61 @@ describe("MemKernelClient", () => {
 });
 
 describe("extension wrapper hooks", () => {
-  test("session_start connects and before_agent_start injects upstream recall", async () => {
+  beforeAll(async () => {
+    process.env.PI_CODING_AGENT_DIR = await mkdtemp(join(tmpdir(), "pmk-agent-"));
     process.env.MEMKERNEL_URL = base;
     process.env.MEMKERNEL_DATA_DIR = await mkdtemp(join(tmpdir(), "pmk-data-"));
     await writeFile(join(process.env.MEMKERNEL_DATA_DIR, "token"), token, "utf8");
     process.env.MEMKERNEL_AUTOSTART = "0";
+  });
+
+  test("manual mode never auto-queries or captures, even after switching scope", async () => {
+    const h = makeHarness();
+    install(h.pi, parseOptions({ backend: "service", policy: "manual" }));
+    const ctx = h.ctx(tmpdir());
+    await h.emit("session_start", {}, ctx);
+    await h.commands.get("memkernel")?.handler("scope demos", ctx);
+    calls.length = 0;
+    for (const prompt of ["staging?", "I prefer tea", "remember language: French"]) {
+      await h.emit("before_agent_start", {messageType:"user",prompt}, ctx);
+      await h.emit("agent_end", {messages:[]}, ctx);
+    }
+    expect(calls.map(c => c.body.user)).toEqual(["language: French"]);
+  });
+
+  test("automatic extraction is opt-in, ignores credentials and isolates tool evidence", async () => {
+    const h = makeHarness();
+    install(h.pi, parseOptions({backend:"service", policy:"automatic", privacy:{captureAssistant:true, captureToolOutput:true}}));
+    const ctx = h.ctx(tmpdir());
+    await h.emit("session_start", {}, ctx);
+    calls.length = 0;
+    for (const prompt of ["Staging moved to 9870", "password=invalid"]) {
+      await h.emit("before_agent_start", {messageType:"user",prompt}, ctx);
+      await h.emit("tool_result", {toolName:"build",content:[{type:"text", text:"Build passed"}]},ctx);
+      await h.emit("agent_end", {messages:[{role:"assistant",content:[{type:"text",text:"Noted"}]}]},ctx);
+    }
+    expect(calls.filter(c=>c.path.endsWith("turn")).map(c=>c.body.assistant)).toEqual(["Noted"]);
+    expect(calls.filter(c=>c.path.endsWith("report")).map(c=>c.body.text)).toEqual(["Build passed"]);
+  });
+
+  test("only the current request gets matching memory", async () => {
     const h = makeHarness();
     piMemKernel(h.pi);
     const cwd = await mkdtemp(join(tmpdir(), "project-"));
     const ctx = h.ctx(cwd);
     await h.emit("session_start", { reason: "startup" }, ctx);
-    const results = await h.emit(
+    await h.emit(
       "before_agent_start",
       { messageType: "user", prompt: "which port does staging use?", systemPrompt: "" },
       ctx,
     );
-    const message = results.find((r) => r && typeof r === "object" && "message" in r) as
-      | { message?: { content?: string; display?: boolean } }
-      | undefined;
-    expect(message?.message?.content).toContain("7443");
-    expect(message?.message?.display).toBe(false);
+    const messages = [{ role: "user", content: "staging" }];
+    const inject = async () => JSON.stringify(await h.emit("context", { messages }, ctx));
+    expect(await inject()).toContain("7443");
+    await h.emit("before_agent_start", { messageType: "user", prompt: "继续" }, ctx);
+    expect(await inject()).not.toContain("7443");
+    await h.emit("before_agent_start", { messageType: "user", prompt: "RSS 订阅有什么更新？" }, ctx);
+    expect(await inject()).not.toContain("7443");
   });
 
   test("tools and hooks forward to upstream ingest and report", async () => {
@@ -179,10 +237,54 @@ describe("extension wrapper hooks", () => {
     const paths = calls.map((c) => c.path);
     expect(paths).toContain("/v1/ingest/turn");
     expect(paths).toContain("/v1/ingest/report");
-    const turn = calls.filter((c) => c.path === "/v1/ingest/turn" && c.body.user === "remember something");
+    const turn = calls.filter((c) => c.path === "/v1/ingest/turn" && c.body.user === "something");
     expect(turn.length).toBe(1);
+    expect(calls.filter(c => c.path === "/v1/ingest/report")).toHaveLength(1);
+    expect(turn[0].body.assistant).toBe("");
     const status = await h.tools.get("memkernel_status")?.execute("c-4", {}, undefined, undefined, ctx);
     expect(status?.content[0].text).toContain("memkernel upstream service");
+  });
+
+  test("home is quiet, secrets never reach recall or writes, scopes are isolated", async () => {
+    const h = makeHarness();
+    piMemKernel(h.pi);
+    const ctx = h.ctx(homedir());
+    await h.emit("session_start", {}, ctx);
+    calls.length = 0;
+    for (const prompt of ["治理吧", "staging port?", "记住 api_key=example-secret", "记住 ccswitch://v1/import?config=test"]) {
+      await h.emit("before_agent_start", { messageType: "user", prompt }, ctx);
+      await h.emit("agent_end", { messages: [] }, ctx);
+    }
+    const unsafe = { memkernel_recall: { query: "Bearer abcdefghijk" },
+      memkernel_remember: { text: "sk-" + "a".repeat(36) }, memkernel_report: { text: "notes", task: "password: abc" } };
+    for (const [name, params] of Object.entries(unsafe)) {
+      const result = await h.tools.get(name)?.execute("s", params, undefined, undefined, ctx);
+      expect(result?.content[0].text).toContain("Skipped");
+    }
+    expect(calls).toHaveLength(0);
+    for (const scope of ["work", "personal"]) {
+      await h.commands.get("memkernel")?.handler("scope " + scope, ctx);
+      await h.emit("before_agent_start", { messageType: "user", prompt: "staging port?" }, ctx);
+    }
+    const queries = calls.filter(c => c.path === "/v1/recall");
+    expect(queries).toHaveLength(2);
+    expect(queries[0].body.project).not.toBe(queries[1].body.project);
+  });
+
+  test("custom limits, score and literal prefixes are honored", async () => {
+    const opts = parseOptions({backend:"service", recall:{minScore:0.88, maxItems:1}, maxFactLength:30, rememberPrefixes:["save+"]});
+    const h = makeHarness();
+    install(h.pi, opts);
+    const ctx = h.ctx(tmpdir());
+    await h.emit("session_start", {}, ctx);
+    calls.length = 0;
+    for (const prompt of ["save+ port: 8443", "save+ " + "x".repeat(36)]) await h.emit("before_agent_start", {messageType:"user",prompt},ctx);
+    expect(calls.map(c=>c.body.user)).toEqual(["port: 8443"]);
+    const items = [0.8,0.95,0.99].map(score=>({src:"U",score,text:"match " + score}));
+    const text = formatRecall({items,profile:[],failing:false}, "match", opts);
+    expect(text).toContain("match 0.95");
+    expect(text).not.toContain("match 0.8");
+    expect(text).not.toContain("match 0.99");
   });
 
   test("the /memkernel command notifies status", async () => {

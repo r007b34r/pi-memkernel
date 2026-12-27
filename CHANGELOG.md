@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0 — development
+
+- Breaking: new installs use local storage and curated capture. No automatic transcript or tool ingestion by default. Existing service environment overrides still select the service backend.
+- Added user-level policies, named scopes, request-only recall, credential filters, local retention, fact replacement and a reusable Python worker with an idle timeout.
+- Added opt-in migration of active user facts with a backup and guarded rollback. Existing snapshots are never overwritten. See the upgrade notes before switching backends.
+
 ## 0.5.0
 
 - Rewritten as a thin wrapper around upstream `memkernel serve`: recall, ingest turn/report, state and auto-start go to the upstream HTTP API; no local reimplementation of the kernel.

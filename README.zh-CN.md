@@ -2,12 +2,7 @@
 
 [English](README.md)
 
-包住上游 [MemKernel](https://github.com/flufy3d/MemKernel) 服务的 Pi 扩展。存储、五区定长布局、`U > T > A` 信任环、淘汰、Qwen3 嵌入与重排、事实抽取都在上游 `memkernel serve` 里跑；这个包只做服务 API 的转发：召回、写入轮次和报告，再把结果塞进 Pi。
-
-## 谁在跑什么
-
-- `memkernel serve`（上游 Python wheel）按项目管理存储，文件是 `.npz`；抽取走配置的 chat 模型，嵌入和重排加载两个 Qwen3 GGUF。
-- 这个扩展在服务没起时自动拉起它，把每轮对话发到 `/v1/ingest/turn`，工具输出发到 `/v1/ingest/report`，回答前用 `/v1/recall` 召回，并作为隐藏的 `<memkernel>` 自定义消息注入。
+Pi 的项目记忆扩展。0.6.0 开发版默认直接写入本机 MemKernel 存储，用 Qwen3 嵌入和重排，不用远端抽取模型。召回内容仍会随请求发送给所选 Pi 模型。
 
 ## 准备
 
@@ -33,49 +28,67 @@ curl -L -o ~/.cache/memkernel/models/qwen3-reranker-0.6b-q8_0.gguf \
 3. 安装 Pi 包：
 
 ```bash
-pi install git:github.com/r007b34r/pi-memkernel
+git clone --branch feat/local-memory-v0.6 https://github.com/r007b34r/pi-memkernel.git
+pi install ./pi-memkernel
 ```
 
-## 配置
+## 设置
 
-| 变量 | 默认值 | 含义 |
-|---|---:|---|
-| `MEMKERNEL_URL` | `http://127.0.0.1:8850` | 已运行 `memkernel serve` 的地址 |
-| `MEMKERNEL_PORT` | `8850` | 扩展自己起服务时用的端口 |
-| `MEMKERNEL_DATA_DIR` | `~/.local/share/pi-memkernel/data` | 上游存储目录（token 和 `.npz` 都在这里） |
-| `MEMKERNEL_BIN` | `~/.local/share/pi-memkernel/venv/bin/memkernel` | 自动启动用的上游 CLI |
-| `MEMKERNEL_AUTOSTART` | 开启 | 设为 `0` 时服务未起就不启动 |
-| `MEMKERNEL_CAPACITY_KB` | `128` | 传给 `memkernel serve --capacity-kb` 的存储大小 |
-| `OPENAI_API_KEY` / `MEMKERNEL_BASE_URL` / `MEMKERNEL_MODEL` | 继承 | 服务的事实抽取模型配置 |
+在用户级 `~/.pi/agent/settings.json`（或 `PI_CODING_AGENT_DIR` 下的 `settings.json`）合并以下字段，然后 `/reload`。不从项目配置读取隐私选项。
 
-## 工具、钩子和命令
+```json
+{
+  "memkernel": {
+    "backend": "local",
+    "policy": "curated",
+    "recall": {
+      "maxItems": 3,
+      "minScore": 0.7
+    },
+    "retention": {
+      "userDays": 180,
+      "toolDays": 7
+    },
+    "privacy": {
+      "filterSecrets": true,
+      "captureAssistant": false,
+      "captureToolOutput": false
+    },
+    "isolation": {
+      "homeDirectory": "manual"
+    },
+    "maxFactLength": 400
+  }
+}
+```
 
-| 项 | 转发调用 |
-|---|---|
-| `memkernel_recall` | `POST /v1/recall {project, query, max_items}` |
-| `memkernel_remember` | `POST /v1/ingest/turn {project, user, assistant}` |
-| `memkernel_report` | `POST /v1/ingest/report {project, task, text}` |
-| `memkernel_status` | `POST /v1/state {project}` |
-| `session_start` | 连接服务，没起就自动启动 |
-| `before_agent_start` | 用提问召回并注入隐藏 `<memkernel>` 消息 |
-| `tool_result` | 把成功的工具输出作为 `T` 报告写入 |
-| `agent_end` | 把本轮用户和助手文本写入 |
-| `session_shutdown` | 停掉本扩展起的子进程 |
-| `/memkernel` | 打印当前项目的服务状态 |
+- manual：仅明确记忆请求和主动查询；curated：另外识别偏好并按相关性召回；automatic：仅允许显式指定 service，向抽取服务提交符合过滤规则的用户消息。助手回复和工具结果各自需要单独开启，且只能在 automatic 下启用。
+- 默认不记录工具日志和助手回复。多行、标记、疑似凭据和超长内容会被跳过。凭据过滤不可关闭，也不能保证识别全部敏感数据。写入上限 16–2000 个 UTF-16 单元；可用 rememberPrefixes 和 preferencePrefixes 字符串数组替换内置中英文前缀。
+- 主目录默认 manual，homeDirectory 设为 inherit 则遵循全局策略。/memkernel scope 名称 在当前工作目录下切换分区，/memkernel scope - 复原；重载或新会话后需重新选定。
+- /memkernel 查看后端、项目、策略和状态。记住 服务端口：7443 可写入单条事实；本地模式相同来源、相同键覆盖旧值。memkernel_recall 主动查询，memkernel_status 查状态，memkernel_remember 与 memkernel_report 分别写用户事实与低信任报告。这些工具的可见性由 Pi 配置控制。
+- 自动召回只注入本轮，最多 1–20 条用户事实，分数阈值 0–1。工具证据只参与主动查询。本地保留期为 1–3650 天，按 UTC 日历日过滤，不物理擦除。上游服务无分数时退回关键词匹配；服务自身负责过期和去重。
 
-项目键取绝对工作目录的哈希，每个目录有各自的上游存储。
+## 后端与升级
+
+- local：首次读写拉起私有 Python 子进程，60 秒空闲后退出。默认解释器为 ~/.local/share/pi-memkernel/venv/bin/python，Windows 为 venv/Scripts/python.exe。可用 MEMKERNEL_PYTHON 指定绝对路径。需要对应平台的上游 wheel 和本地模型。
+- service：使用上游 memkernel serve，抽取服务可能把内容发送到配置的模型供应商。未显式选择后端时，只要设置 MEMKERNEL_URL、MEMKERNEL_PORT 或 MEMKERNEL_BIN 之一即沿用服务模式。仅连接回环地址，默认端口 8850。设置 URL 时默认连接现有服务；MEMKERNEL_AUTOSTART=1 可显式启动，设为 0 禁止启动。不要公开服务 token。
+- MEMKERNEL_DATA_DIR 默认为 ~/.local/share/pi-memkernel/data，MEMKERNEL_CAPACITY_KB 默认 128。新库使用独立的 curated/ 目录，不读取旧队列，切换后端不会自动迁移。想保留 0.5 的抽取流程，请显式设置 backend 为 service、policy 为 automatic，再按需开启捕获选项。
+- 可选迁移：先停止旧写入，确认队列已落盘。在原工作目录、默认分区用 local 运行 /memkernel migrate check，仅检查已保存的活动用户记录。/memkernel migrate apply 经交互确认后备份完整旧快照，在空的新库中导入筛选通过的用户事实（按导入日计时）。备份可能含敏感历史，须妥善保护。目标已存在或键冲突时拒绝覆盖。
+- /memkernel migrate rollback 经确认后把未修改的导入库移至 .rolled-back.npz；如有后续写入则拒绝。原库保持不变，改回 service 并重载即可重新使用。回滚不合并新旧数据。
 
 ## 开发
 
 ```bash
 bun install
-bun test          # 7 项测试，对着实现上游 serve 协议的本地 HTTP 服务
+bun test
+~/.local/share/pi-memkernel/venv/bin/python -B -m unittest test.local_test
+bun test/worker.integration.ts
 bun run typecheck
 ```
 
 ## 致谢
 
-MemKernel 的作者是 [flufy3d](https://github.com/flufy3d) 和贡献者：https://github.com/flufy3d/MemKernel，MIT 许可。原许可文本在 `LICENSES/MemKernel-MIT.txt`。这个仓库只包了一层服务 API。
+MemKernel 的作者是 [flufy3d](https://github.com/flufy3d) 和贡献者：https://github.com/flufy3d/MemKernel，MIT 许可。原许可文本在 `LICENSES/MemKernel-MIT.txt`。
 
 ## 许可证
 

@@ -1,7 +1,7 @@
 {
   "name": "pi-memkernel",
-  "version": "0.5.0",
-  "description": "Pi coding agent extension wrapping the upstream MemKernel (memkernel serve) long-term memory service.",
+  "version": "0.6.0",
+  "description": "Local-first, scoped memory for Pi with configurable recall and optional MemKernel service extraction.",
   "license": "MIT",
   "type": "module",
   "repository": {
@@ -18,7 +18,8 @@
     "agent-memory"
   ],
   "files": [
-    "src",
+    "src/*.ts",
+    "src/*.py",
     "README.md",
     "README.zh-CN.md",
     "LICENSE",
